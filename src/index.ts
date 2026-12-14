@@ -17,6 +17,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const codex = config.codexPath ? config.codexPath : await ctx.subprocess.resolveExecutable('codex').catch(() => undefined)
   if (codex === undefined) throw new Error('dsh-codex: codex CLI is not available')
   const adapter = new CodeAgentsAdapter(ctx, { codex })
+  void adapter.listModels('dsh-codex')
   const dispose = ctx.llm.registerAdapter([...PROVIDER_IDS], adapter)
   await registerUsageRoute(ctx, codex)
   ctx.on('agent/disposed', async ({ agent }) => { await adapter.disposeAgent(agent.id as string) })
