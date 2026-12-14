@@ -329,17 +329,11 @@ export class CodeAgentsAdapter extends LlmAdapter {
     if (backend === undefined || executable === undefined) return []
     const cached = this.#modelCache.get(provider)
     if (cached?.value !== undefined && cached.expiresAt > Date.now()) return cached.value
-    if (cached?.pending !== undefined) return cached.pending
+    if (cached?.pending !== undefined) return cached.value ?? []
     const pending = this.#loadModels(provider, backend, executable)
     this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, pending })
-    try {
-      const value = await pending
-      this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value })
-      return value
-    } catch (error) {
-      this.#modelCache.delete(provider)
-      return []
-    }
+    void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value }) }, () => { this.#modelCache.delete(provider) })
+    return cached?.value ?? []
   }
 
   async #loadModels(provider: string, backend: Backend, executable: string): Promise<readonly LlmModelInfo[]> {
