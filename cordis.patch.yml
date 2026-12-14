@@ -1,0 +1,13 @@
+- insert:
+    - id: preset-codex
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: codex
+        name: Codex
+        description: Use the local Codex CLI as the complete agent runtime inside DSH.
+        order: 20
+        plugins:
+          - id: codex-agent-route
+            name: '@sophiadata-ai/dsh-codex/route'
+    - id: llm-codex
+      name: '@sophiadata-ai/dsh-codex'
