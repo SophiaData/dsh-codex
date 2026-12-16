@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { providerFor } from './runtime.ts'
 
 export const name = 'codex-agent-route'
-export const inject = ['agents', 'agentPresets']
+export const inject = ['agents', 'agentPresets', 'sessionController']
 type Selection = { provider: string; model: string; reasoningEffort?: string }
 function control(agent: Agent): { current(): Selection | undefined; select(selection: Selection): void } | undefined {
   const value = (agent as Agent & { model?: unknown }).model
@@ -17,7 +17,10 @@ export function apply(ctx: Context): void {
     if (ctx.agentPresets.composedPreset(agent.ctx) !== 'codex') return
     const current = control(agent)?.current()
     if (current?.provider === providerFor('codex')) return
-    control(agent)?.select({ provider: providerFor('codex'), model: current?.model ?? 'default' })
+    const selection = { provider: providerFor('codex'), model: current?.model ?? 'default' }
+    control(agent)?.select(selection)
+    const controller = ctx.get('sessionController') as { selectModel(request: { sessionId: string } & Selection): Promise<unknown> } | undefined
+    if (controller !== undefined) void controller.selectModel({ sessionId: agent.id, ...selection })
   }
   ctx.on('agent/created', ({ agent }) => {
     let attempts = 0
