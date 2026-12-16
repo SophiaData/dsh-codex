@@ -19,7 +19,21 @@ export function apply(ctx: Context): void {
     if (current?.provider === providerFor('codex')) return
     control(agent)?.select({ provider: providerFor('codex'), model: current?.model ?? 'default' })
   }
-  ctx.on('agent/created', ({ agent }) => { sync(agent); return undefined })
+  ctx.on('agent/created', ({ agent }) => {
+    let attempts = 0
+    const check = (): void => {
+      if (ctx.agentPresets.composedPreset(agent.ctx) !== undefined) { sync(agent); return }
+      if (++attempts < 25) setTimeout(check, 100).unref?.()
+    }
+    check()
+    return undefined
+  })
+  const onPresetSelected = ctx.on as (event: 'agent-preset/selected', handler: (sessionId: string, preset: string) => void) => () => void
+  onPresetSelected('agent-preset/selected', (sessionId, preset) => {
+    if (preset !== 'codex') return
+    const agent = ctx.agents.get(sessionId as never)
+    if (agent !== undefined) sync(agent)
+  })
   ctx.on('agent/request', async ({ agent }, next) => {
     const upstream = await next()
     if (ctx.agentPresets.composedPreset(agent.ctx) !== 'codex' || control(agent) !== undefined) return upstream
