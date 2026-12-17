@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
 import { runProbe } from './probe.ts'
+import { codexChildEnv } from './user-env.ts'
 
 export type Backend = 'codex'
 export const PROVIDER_IDS = ['dsh-codex'] as const
@@ -80,7 +81,7 @@ class BackendSession {
     this.#agent = agent
     this.#cwd = cwd
     this.#approval = ctx.approval
-    this.#process = new JsonLineProcess(ctx.subprocess, [executable, ...runtimeArgs(backend)], cwd)
+    this.#process = new JsonLineProcess(ctx.subprocess, [executable, ...runtimeArgs(backend)], cwd, backend === 'codex' ? codexChildEnv() : undefined)
     this.#process.onInbound(message => {
       if (message.method === 'agy/event' && isRecord(message.params) && message.params.event === 'init') this.#agyInit = message.params
     })
