@@ -283,7 +283,11 @@ class BackendSession {
     }
     if (message.id !== undefined) {
       if (message.method === 'session/request_permission') {
-        this.#process.respond(message.id, { outcome: { outcome: 'cancelled' } })
+        const params = isRecord(message.params) ? message.params : {}
+        const reason = textOf(params.reason) ?? textOf(params.command) ?? textOf(params.description)
+        void this.#approval.request({ agent: this.#agent, toolName: 'Codex permission request', ...(reason === undefined ? {} : { reason }) }).then(outcome => {
+          this.#process.respond(message.id!, { outcome: { outcome: outcome === 'allowed-once' ? 'approved' : 'cancelled' } })
+        }).catch(() => { this.#process.respond(message.id!, { outcome: { outcome: 'cancelled' } }) })
         return
       }
       if (message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval') {
