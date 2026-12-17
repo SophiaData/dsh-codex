@@ -371,7 +371,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const entries = await this.listModels(provider)
     const selected = entries.find(entry => entry.id === model) ?? entries[0]
     if (selected === undefined) return { provider, id: model || 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }
-    return selected as LlmResolvedModelInfo
+    return model === 'default' ? { ...selected, id: 'default' } as LlmResolvedModelInfo : selected as LlmResolvedModelInfo
   }
   async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
     return { model: await this.resolveModel(provider, model), stream: options => this.stream(options) }
