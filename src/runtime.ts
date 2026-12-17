@@ -333,7 +333,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const fallback: readonly LlmModelInfo[] = [{ provider, id: 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }]
     const pending = this.#loadModels(provider, backend, executable)
     this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback, pending })
-    void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: value.length === 0 ? fallback : value }) }, () => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback }) })
+    void pending.then(value => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: [fallback[0]!, ...value.filter(entry => entry.id !== 'default')] }) }, () => { this.#modelCache.set(provider, { expiresAt: Date.now() + 60_000, value: fallback }) })
     return fallback
   }
 
