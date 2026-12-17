@@ -17,7 +17,7 @@ export function apply(ctx: Context): void {
     if (ctx.agentPresets.composedPreset(agent.ctx) !== 'codex') return
     const current = control(agent)?.current()
     if (current?.provider === providerFor('codex')) return
-    const selection = { provider: providerFor('codex'), model: current?.model ?? 'default' }
+    const selection = { provider: providerFor('codex'), model: current?.provider === providerFor('codex') ? current.model : 'default' }
     control(agent)?.select(selection)
     const controller = ctx.get('sessionController') as { selectModel(request: { sessionId: string } & Selection): Promise<unknown> } | undefined
     if (controller !== undefined) void controller.selectModel({ sessionId: agent.id, ...selection })
