@@ -18,9 +18,10 @@ window.__ModuleLoader__.load({
       )
     }
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sidebarRightTabs'],
       apply(ctx) {
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({ name: 'conversation.composer.dock', id: 'dsh-codex-native-cli', order: 10 }, NativeCliPanel))
+        ctx.effect(() => ctx.sidebarRightTabs.register({ id: 'dsh-codex-native-cli', kind: 'dsh-codex-native-cli', priority: 'extension', title: () => 'Codex CLI' }), 'dsh-codex: native CLI tab')
+        ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({ name: 'sidebar.right.pane.tab', key: 'dsh-codex-native-cli' }, NativeCliPanel))
       },
     }
   },
