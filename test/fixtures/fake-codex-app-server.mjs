@@ -107,6 +107,7 @@ input.on('line', line => {
         event('item/reasoning/summaryTextDelta', { delta: 'more' })
         event('item/commandExecution/outputDelta', { itemId: 'cmd-1', delta: 'line2\n' })
         event('item/mcpToolCall/progress', { itemId: 'mcp-2', message: 'progress' })
+        event('item/fileChange/outputDelta', { itemId: 'file-3', delta: 'edited\n' })
         event('item/agentMessage/delta', { delta: 'world' })
         event('account/rateLimits/updated', { inputTokens: 3, outputTokens: 2 })
         completeTurn()

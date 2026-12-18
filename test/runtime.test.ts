@@ -268,29 +268,50 @@ test('runtime sends a placeholder for an offloaded image instead of forwarding b
   assert.match(turn.params.input[0].text, /Normalized copy/)
 })
 
-test('runtime aggregates tool output by itemId and streams reasoning, text and usage', async t => {
+test('runtime reports Codex tool progress without executable tool-call blocks and keeps reasoning, text and usage', async t => {
   const { adapter } = createAdapterHarness(['tools'])
   t.after(async () => { await adapter.close() })
   const chunks = await collect(adapter.stream(options('tools')))
   const starts = chunks.filter(chunk => chunk.type === 'block-start')
   assert.equal(starts.filter(chunk => chunk.blockType === 'text').length, 1)
-  assert.equal(starts.filter(chunk => chunk.blockType === 'reasoning').length, 1)
-  const toolStarts = starts.filter(chunk => chunk.blockType === 'tool-call')
-  assert.equal(toolStarts.length, 2)
-  const toolDeltas = chunks.filter(chunk => chunk.type === 'tool-call-delta')
-  const commandDeltas = toolDeltas.filter(chunk => chunk.id === 'cmd-1')
-  assert.equal(commandDeltas.length, 2)
-  assert.deepEqual(commandDeltas.map(chunk => chunk.argumentsDelta), ['line1\n', 'line2\n'])
-  assert.equal(new Set(commandDeltas.map(chunk => chunk.index)).size, 1)
-  assert.ok(commandDeltas.every(chunk => chunk.name === 'command'))
-  const mcpDeltas = toolDeltas.filter(chunk => chunk.id === 'mcp-2')
-  assert.equal(mcpDeltas.length, 1)
-  assert.equal(mcpDeltas[0].argumentsDelta, 'progress')
-  const toolEnds = chunks.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
-  assert.equal(toolEnds.length, 2)
-  assert.equal(toolEnds.find(chunk => chunk.block.id === 'cmd-1').block.arguments, 'line1\nline2\n')
-  assert.equal(toolEnds.find(chunk => chunk.block.id === 'mcp-2').block.arguments, 'progress')
-  assert.equal(chunks.filter(chunk => chunk.type === 'reasoning-delta').map(chunk => chunk.text).join(''), 'think-more')
+  assert.equal(starts.filter(chunk => chunk.blockType === 'reasoning').length, 4)
+  assert.equal(starts.filter(chunk => chunk.blockType === 'tool-call').length, 0)
+  assert.equal(chunks.filter(chunk => chunk.type === 'tool-call-delta').length, 0)
+  const ends = chunks.filter(chunk => chunk.type === 'block-end')
+  assert.equal(ends.filter(chunk => chunk.block.type === 'tool-call').length, 0)
+  const reasoningEnds = ends.filter(chunk => chunk.block.type === 'reasoning')
+  assert.equal(reasoningEnds.length, 4)
+
+  const modelReasoning = reasoningEnds.find(chunk => chunk.block.text === 'think-more')
+  assert.ok(modelReasoning)
+  assert.deepEqual(
+    chunks.filter(chunk => chunk.type === 'reasoning-delta' && chunk.index === modelReasoning.index).map(chunk => chunk.text),
+    ['think-', 'more'],
+  )
+  const progressDeltas = heading => {
+    const end = reasoningEnds.find(chunk => chunk.block.text.startsWith(heading))
+    assert.ok(end, `missing tool progress block ${heading}`)
+    return chunks.filter(chunk => chunk.type === 'reasoning-delta' && chunk.index === end.index).map(chunk => chunk.text)
+  }
+  assert.deepEqual(progressDeltas('[Codex command progress: cmd-1]\n'), [
+    '[Codex command progress: cmd-1]\n',
+    'line1\n',
+    'line2\n',
+  ])
+  assert.deepEqual(progressDeltas('[Codex MCP tool progress: mcp-2]\n'), [
+    '[Codex MCP tool progress: mcp-2]\n',
+    'progress',
+  ])
+  assert.deepEqual(progressDeltas('[Codex file change progress: file-3]\n'), [
+    '[Codex file change progress: file-3]\n',
+    'edited\n',
+  ])
+  assert.deepEqual(reasoningEnds.map(chunk => chunk.block.text), [
+    'think-more',
+    '[Codex command progress: cmd-1]\nline1\nline2\n',
+    '[Codex MCP tool progress: mcp-2]\nprogress',
+    '[Codex file change progress: file-3]\nedited\n',
+  ])
   assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'hello world')
   const usageIndex = chunks.findIndex(chunk => chunk.type === 'usage')
   assert.deepEqual(chunks[usageIndex].usage, { inputTokens: 3, outputTokens: 2 })
