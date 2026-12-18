@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 
 const scenario = process.env.DSH_CODEX_FAKE_SCENARIO ?? 'models'
@@ -59,14 +60,31 @@ input.on('line', line => {
     return
   }
   if (message.id === undefined) return
-  const { id, method } = message
+  const { id, method, params } = message
   switch (method) {
     case 'initialize':
       send({ jsonrpc: '2.0', id, result: {} })
       break
     case 'thread/start':
-      send({ jsonrpc: '2.0', id, result: { thread: { id: 'thread-1' } } })
+      send({ jsonrpc: '2.0', id, result: { thread: { id: `thread-${randomUUID()}`, cwd: params?.cwd ?? null, turns: [] } } })
       break
+    case 'thread/resume': {
+      if (scenario === 'resume-fail') {
+        send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'thread not found' } })
+        break
+      }
+      const threadId = params?.threadId
+      if (typeof threadId !== 'string' || threadId.length === 0) {
+        send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'invalid threadId' } })
+        break
+      }
+      if (scenario === 'resume-without-id') {
+        send({ jsonrpc: '2.0', id, result: { cwd: params?.cwd ?? null, model: 'gpt-6-astra', modelProvider: 'codexfree' } })
+        break
+      }
+      send({ jsonrpc: '2.0', id, result: { thread: { id: threadId, cwd: params?.cwd ?? null, turns: [] }, cwd: params?.cwd ?? null, model: 'gpt-6-astra', modelProvider: 'codexfree' } })
+      break
+    }
     case 'model/list':
       modelList(id)
       break

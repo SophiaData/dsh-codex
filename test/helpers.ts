@@ -1,17 +1,26 @@
 import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CodeAgentsAdapter } from '../src/runtime.ts'
+import { ThreadStore } from '../src/thread-store.ts'
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-codex-app-server.mjs')
+const tempDirs = []
+process.once('exit', () => {
+  for (const dir of tempDirs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* best-effort test cleanup */ }
+  }
+})
 
 export function createFakeRuntime(scenarios = ['models']) {
   const spawns = []
   let call = 0
   const runtime = {
     spawn(options) {
-      const scenario = scenarios[Math.min(call, scenarios.length - 1)] ?? 'models'
-      call += 1
+      const index = call++
+      const scenario = scenarios[Math.min(index, scenarios.length - 1)] ?? 'models'
       const child = spawn(process.execPath, [fixture], {
         cwd: options.cwd,
         env: { ...process.env, ...(options.env ?? {}), DSH_CODEX_FAKE_SCENARIO: scenario },
@@ -49,10 +58,21 @@ export function sentMessages(spawn) {
   return spawn.sent.join('').split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
-export function createAdapterHarness(scenarios, onApproval) {
+export function createAdapterHarness(scenarios, onApproval, harnessOptions = {}) {
   const fake = createFakeRuntime(scenarios)
   const approvals = []
-  const agent = { id: 'agent-1', ctx: {}, session: { header: { cwd: process.cwd() } } }
+  const agentId = harnessOptions.agentId ?? 'agent-1'
+  const cwd = harnessOptions.cwd ?? process.cwd()
+  let threadStore = harnessOptions.threadStore
+  if (typeof threadStore === 'string') threadStore = new ThreadStore({ filePath: threadStore })
+  if (threadStore === undefined) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-codex-test-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'threads.json')
+    writeFileSync(filePath, '{}\n')
+    threadStore = new ThreadStore({ filePath })
+  }
+  const agent = { id: agentId, ctx: {}, session: { header: { cwd } } }
   const ctx = {
     subprocess: fake.runtime,
     approval: {
@@ -63,8 +83,8 @@ export function createAdapterHarness(scenarios, onApproval) {
     },
     agents: { currentInitiator: () => agent, get: () => agent },
   }
-  const adapter = new CodeAgentsAdapter(ctx, { codex: 'fake-codex' })
-  return { adapter, fake, approvals, agent }
+  const adapter = new CodeAgentsAdapter(ctx, { codex: 'fake-codex' }, threadStore)
+  return { adapter, fake, approvals, agent, threadStore }
 }
 
 export function options(text = 'hello', extra = {}) {

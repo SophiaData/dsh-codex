@@ -1,7 +1,27 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { approvalGranted } from '../src/runtime.ts'
+import { ThreadStore } from '../src/thread-store.ts'
 import { collect, createAdapterHarness, options, sentMessages, waitFor } from './helpers.ts'
+
+function tempThreadStore(t, now = Date.now) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-codex-runtime-store-'))
+  t.after(() => { rmSync(dir, { recursive: true, force: true }) })
+  const filePath = join(dir, 'threads.json')
+  writeFileSync(filePath, '{}\n')
+  return new ThreadStore({ filePath, now })
+}
+
+function captureWarnings(t) {
+  const warnings = []
+  const original = console.warn
+  console.warn = (...args) => { warnings.push(args.join(' ')) }
+  t.after(() => { console.warn = original })
+  return warnings
+}
 
 test('runtime streams text deltas before the turn completes', { timeout: 5000 }, async t => {
   const { adapter, fake } = createAdapterHarness(['stream'])
@@ -147,4 +167,137 @@ test('runtime yields partial text then fails cleanly and recovers on the next tu
   const second = await collect(adapter.stream(options('recover second')))
   assert.equal(second.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'recovered')
   assert.equal(second.at(-1).type, 'finish')
+})
+
+test('runtime resumes the saved native thread after an adapter restart', { timeout: 5000 }, async t => {
+  const times = [1000, 2000]
+  const store = tempThreadStore(t, () => times.shift() ?? 2000)
+  const first = createAdapterHarness(['models'], undefined, { threadStore: store })
+  t.after(async () => { await first.adapter.close() })
+  await collect(first.adapter.stream(options('first process')))
+  const saved = store.get('agent-1')
+  assert.match(saved.threadId, /^thread-/)
+  assert.equal(saved.cwd, process.cwd())
+  assert.equal(saved.updatedAt, 1000)
+  await first.adapter.close()
+  assert.deepEqual(store.get('agent-1'), saved)
+
+  const second = createAdapterHarness(['models'], undefined, { threadStore: store })
+  t.after(async () => { await second.adapter.close() })
+  const chunks = await collect(second.adapter.stream(options('second process')))
+  assert.equal(chunks.at(-1).type, 'finish')
+  assert.equal(second.fake.spawns.length, 1)
+  const messages = sentMessages(second.fake.spawns[0])
+  assert.deepEqual(messages.filter(message => message.method === 'thread/resume').map(message => message.params), [
+    { threadId: saved.threadId, cwd: process.cwd() },
+  ])
+  assert.equal(messages.some(message => message.method === 'thread/start'), false)
+  assert.equal(messages.find(message => message.method === 'turn/start').params.threadId, saved.threadId)
+  assert.deepEqual(store.get('agent-1'), { threadId: saved.threadId, cwd: process.cwd(), updatedAt: 2000 })
+})
+
+test('runtime uses the saved threadId when a successful resume response omits the thread id', { timeout: 5000 }, async t => {
+  const store = tempThreadStore(t)
+  const first = createAdapterHarness(['models'], undefined, { threadStore: store })
+  t.after(async () => { await first.adapter.close() })
+  await collect(first.adapter.stream(options('create before minimal resume')))
+  const saved = store.get('agent-1')
+  await first.adapter.close()
+
+  const second = createAdapterHarness(['resume-without-id'], undefined, { threadStore: store })
+  t.after(async () => { await second.adapter.close() })
+  const chunks = await collect(second.adapter.stream(options('resume without returned id')))
+  assert.equal(chunks.at(-1).type, 'finish')
+  const messages = sentMessages(second.fake.spawns[0])
+  assert.equal(messages.some(message => message.method === 'thread/start'), false)
+  assert.equal(messages.find(message => message.method === 'thread/resume').params.threadId, saved.threadId)
+  assert.equal(messages.find(message => message.method === 'turn/start').params.threadId, saved.threadId)
+  assert.equal(store.get('agent-1')?.threadId, saved.threadId)
+})
+
+test('runtime falls back to thread/start when resume fails and overwrites the mapping', { timeout: 5000 }, async t => {
+  const times = [1000, 2000]
+  const store = tempThreadStore(t, () => times.shift() ?? 2000)
+  const warnings = captureWarnings(t)
+  const first = createAdapterHarness(['models'], undefined, { threadStore: store })
+  t.after(async () => { await first.adapter.close() })
+  await collect(first.adapter.stream(options('create before failure')))
+  await first.adapter.close()
+  const saved = store.get('agent-1')
+
+  const second = createAdapterHarness(['resume-fail'], undefined, { threadStore: store })
+  t.after(async () => { await second.adapter.close() })
+  const chunks = await collect(second.adapter.stream(options('resume should fall back')))
+  assert.equal(chunks.at(-1).type, 'finish')
+  assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'OK')
+  const messages = sentMessages(second.fake.spawns[0])
+  const resumeIndex = messages.findIndex(message => message.method === 'thread/resume')
+  const startIndex = messages.findIndex(message => message.method === 'thread/start')
+  const turnIndex = messages.findIndex(message => message.method === 'turn/start')
+  assert.ok(resumeIndex >= 0 && resumeIndex < startIndex && startIndex < turnIndex)
+  assert.equal(messages[resumeIndex].params.threadId, saved.threadId)
+  const replacementId = messages[turnIndex].params.threadId
+  assert.notEqual(replacementId, saved.threadId)
+  assert.deepEqual(store.get('agent-1'), { threadId: replacementId, cwd: process.cwd(), updatedAt: 2000 })
+  assert.ok(warnings.some(warning => warning.includes('thread/resume failed')))
+})
+
+test('runtime starts a fresh thread and updates the mapping when cwd changes', { timeout: 5000 }, async t => {
+  const store = tempThreadStore(t)
+  const { adapter, fake, agent } = createAdapterHarness(['models'], undefined, { threadStore: store })
+  t.after(async () => { await adapter.close() })
+  await collect(adapter.stream(options('first cwd')))
+  const firstThreadId = store.get('agent-1')?.threadId
+
+  const changedCwd = join(process.cwd(), 'test')
+  agent.session.header.cwd = changedCwd
+  await collect(adapter.stream(options('second cwd')))
+  assert.equal(fake.spawns.length, 2)
+  const messages = sentMessages(fake.spawns[1])
+  assert.equal(messages.some(message => message.method === 'thread/resume'), false)
+  const start = messages.find(message => message.method === 'thread/start')
+  assert.deepEqual(start.params, { cwd: changedCwd })
+  const turn = messages.find(message => message.method === 'turn/start')
+  assert.notEqual(turn.params.threadId, firstThreadId)
+  const updated = store.get('agent-1')
+  assert.equal(updated?.threadId, turn.params.threadId)
+  assert.equal(updated?.cwd, changedCwd)
+})
+
+test('runtime resumes the thread after its app-server exits unexpectedly', { timeout: 5000 }, async t => {
+  const store = tempThreadStore(t)
+  const { adapter, fake } = createAdapterHarness(['models', 'models'], undefined, { threadStore: store })
+  t.after(async () => { await adapter.close() })
+  await collect(adapter.stream(options('before crash')))
+  const saved = store.get('agent-1')
+  fake.spawns[0].handle.terminate()
+  await fake.spawns[0].handle.waitForExit()
+  await new Promise(resolve => setImmediate(resolve))
+
+  const chunks = await collect(adapter.stream(options('after crash')))
+  assert.equal(chunks.at(-1).type, 'finish')
+  assert.equal(fake.spawns.length, 2)
+  const messages = sentMessages(fake.spawns[1])
+  assert.deepEqual(messages.filter(message => message.method === 'thread/resume').map(message => message.params), [
+    { threadId: saved.threadId, cwd: process.cwd() },
+  ])
+  assert.equal(messages.some(message => message.method === 'thread/start'), false)
+  assert.equal(messages.find(message => message.method === 'turn/start').params.threadId, saved.threadId)
+})
+
+test('disposeAgent removes the persisted mapping and the next request starts a fresh thread', { timeout: 5000 }, async t => {
+  const store = tempThreadStore(t)
+  const { adapter, fake } = createAdapterHarness(['models', 'models'], undefined, { threadStore: store })
+  t.after(async () => { await adapter.close() })
+  await collect(adapter.stream(options('before dispose')))
+  const saved = store.get('agent-1')
+
+  await adapter.disposeAgent('agent-1')
+  assert.equal(store.get('agent-1'), undefined)
+  assert.equal(new ThreadStore({ filePath: store.filePath }).get('agent-1'), undefined)
+  await collect(adapter.stream(options('after dispose')))
+  assert.equal(fake.spawns.length, 2)
+  assert.equal(sentMessages(fake.spawns[1]).some(message => message.method === 'thread/resume'), false)
+  assert.ok(sentMessages(fake.spawns[1]).some(message => message.method === 'thread/start'))
+  assert.notEqual(store.get('agent-1')?.threadId, saved.threadId)
 })

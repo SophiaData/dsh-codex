@@ -11,12 +11,12 @@ import { registerUsageRoute } from './usage.ts'
 
 export const name = 'llm-codex'
 export const inject = ['llm', 'agents', 'subprocess', 'agentPresets', 'approval', 'webServer']
-export interface Config { codexPath?: string }
-export const Config: z<Config> = z.object({ codexPath: z.string().default('') })
+export interface Config { codexPath?: string; threadStorePath?: string }
+export const Config: z<Config> = z.object({ codexPath: z.string().default(''), threadStorePath: z.string().default('') })
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const codex = config.codexPath ? config.codexPath : await ctx.subprocess.resolveExecutable('codex').catch(() => undefined)
   if (codex === undefined) throw new Error('dsh-codex: codex CLI is not available')
-  const adapter = new CodeAgentsAdapter(ctx, { codex })
+  const adapter = new CodeAgentsAdapter(ctx, { codex }, config.threadStorePath || undefined)
   void adapter.listModels('dsh-codex')
   const dispose = ctx.llm.registerAdapter([...PROVIDER_IDS], adapter)
   await registerUsageRoute(ctx, codex)

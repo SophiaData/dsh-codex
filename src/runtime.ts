@@ -6,6 +6,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
 import { codexChildEnv } from './user-env.ts'
+import { ThreadStore } from './thread-store.ts'
 
 export type Backend = 'codex'
 export const PROVIDER_IDS = ['dsh-codex'] as const
@@ -201,6 +202,8 @@ class TurnOutput {
 class BackendSession {
   readonly #cwd: string
   readonly #agent: Agent
+  readonly #agentId: string
+  readonly #threadStore: ThreadStore
   readonly #approval: { request(req: { agent: Agent; toolName: string; reason?: string; signal?: AbortSignal }): Promise<ApprovalOutcome> }
   readonly #process: JsonLineProcess
   #threadId?: string
@@ -211,9 +214,11 @@ class BackendSession {
   #output: TurnOutput | undefined
   #turnSignal: AbortSignal | undefined
 
-  constructor(ctx: Context, agent: Agent, cwd: string, executable: string, onExit: () => void) {
+  constructor(ctx: Context, agent: Agent, cwd: string, executable: string, threadStore: ThreadStore, onExit: () => void) {
     this.#agent = agent
+    this.#agentId = String(agent.id)
     this.#cwd = cwd
+    this.#threadStore = threadStore
     this.#approval = ctx.approval
     this.#process = new JsonLineProcess(ctx.subprocess, [executable, 'app-server'], cwd, codexChildEnv())
     this.#process.onExit(() => { this.#output?.fail(new Error('dsh-codex process exited')); onExit() })
@@ -245,10 +250,7 @@ class BackendSession {
     }
     signal?.addEventListener('abort', abort, { once: true })
     try {
-      if (this.#threadId === undefined) {
-        const created = await this.#process.request('thread/start', { cwd: this.#cwd })
-        this.#threadId = this.#extractId(created, 'thread')
-      }
+      await this.#ensureThread()
       if (signal?.aborted) throw abortError(signal)
       const response = await this.#process.request('turn/start', { threadId: this.#threadId, input: [{ type: 'text', text: prompt }], ...(model === 'default' ? {} : { model }), ...(reasoningEffort === undefined ? {} : { effort: reasoningEffort }) })
       this.#turnId = this.#extractId(response, 'turn')
@@ -266,6 +268,32 @@ class BackendSession {
       this.#output = undefined
       this.#turnId = undefined
       this.#turnSignal = undefined
+    }
+  }
+
+  async #ensureThread(): Promise<void> {
+    if (this.#threadId !== undefined) return
+    const saved = this.#threadStore.get(this.#agentId)
+    if (saved !== undefined && saved.cwd === this.#cwd) {
+      try {
+        const resumed = await this.#process.request('thread/resume', { threadId: saved.threadId, cwd: this.#cwd })
+        this.#threadId = this.#threadIdFrom(resumed) ?? saved.threadId
+        await this.#rememberThread(this.#threadId)
+        return
+      } catch (error) {
+        console.warn(`[dsh-codex] thread/resume failed; starting a new thread (${error instanceof Error ? error.message : String(error)})`)
+      }
+    }
+    const created = await this.#process.request('thread/start', { cwd: this.#cwd })
+    this.#threadId = this.#extractId(created, 'thread')
+    await this.#rememberThread(this.#threadId)
+  }
+
+  async #rememberThread(threadId: string): Promise<void> {
+    try {
+      await this.#threadStore.set(this.#agentId, threadId, this.#cwd)
+    } catch (error) {
+      console.warn(`[dsh-codex] failed to persist thread mapping (${error instanceof Error ? error.message : String(error)})`)
     }
   }
 
@@ -341,21 +369,34 @@ class BackendSession {
 
   #extractId(value: unknown, key: string): string {
     if (!isRecord(value)) throw new Error(`dsh-codex: ${key} creation returned no id`)
+    const id = this.#threadIdFrom(value, key)
+    if (id !== undefined) return id
+    throw new Error(`dsh-codex: ${key} creation returned no id`)
+  }
+
+  #threadIdFrom(value: unknown, key = 'thread'): string | undefined {
+    if (!isRecord(value)) return undefined
     const candidate = value[key]
     if (isRecord(candidate) && typeof candidate.id === 'string') return candidate.id
     if (typeof value[`${key}Id`] === 'string') return value[`${key}Id`] as string
     if (typeof value.id === 'string') return value.id
     if (typeof value.sessionId === 'string') return value.sessionId
-    throw new Error(`dsh-codex: ${key} creation returned no id`)
+    return undefined
   }
 }
 
 export class CodeAgentsAdapter extends LlmAdapter {
   readonly #ctx: Context
   readonly #executables: Partial<Record<Backend, string>>
+  readonly #threadStore: ThreadStore
   readonly #agents = new Map<string, SessionState>()
   readonly #modelCache = new Map<string, { expiresAt: number; value?: readonly LlmModelInfo[]; pending?: Promise<readonly LlmModelInfo[]> }>()
-  constructor(ctx: Context, executables: Partial<Record<Backend, string>>) { super(); this.#ctx = ctx; this.#executables = executables }
+  constructor(ctx: Context, executables: Partial<Record<Backend, string>>, threadStore: ThreadStore | string = new ThreadStore()) {
+    super()
+    this.#ctx = ctx
+    this.#executables = executables
+    this.#threadStore = typeof threadStore === 'string' ? new ThreadStore({ filePath: threadStore }) : threadStore
+  }
 
   providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: 'Codex CLI' } }
   providerRetryPolicy(): ResolvedRetryPolicy { return NO_RETRY }
@@ -425,7 +466,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
       const executable = this.#executables[backend]
       if (executable === undefined) throw new Error(`dsh-codex: ${backend} CLI is not available`)
       let session!: BackendSession
-      session = new BackendSession(this.#ctx, agent, cwd, executable, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
+      session = new BackendSession(this.#ctx, agent, cwd, executable, this.#threadStore, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
       state = { backend, cwd, session, queue: Promise.resolve() }
       this.#agents.set(key, state)
     }
@@ -439,9 +480,15 @@ export class CodeAgentsAdapter extends LlmAdapter {
 
   async disposeAgent(agentId: string): Promise<void> {
     const state = this.#agents.get(agentId)
-    if (state === undefined) return
-    this.#agents.delete(agentId)
-    await state.session.close().catch(() => undefined)
+    if (state !== undefined) {
+      this.#agents.delete(agentId)
+      await state.session.close().catch(() => undefined)
+    }
+    try {
+      await this.#threadStore.delete(agentId)
+    } catch (error) {
+      console.warn(`[dsh-codex] failed to delete thread mapping (${error instanceof Error ? error.message : String(error)})`)
+    }
   }
 
   async close(): Promise<void> {
