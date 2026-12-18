@@ -1,7 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, ResolvedRetryPolicy, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, offloadedImageText } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { Buffer } from 'node:buffer'
@@ -33,6 +33,7 @@ interface ImageAttachments {
   readImage?(ref: ImageAttachmentRefLike, signal?: AbortSignal): Promise<{ data?: unknown; ref?: ImageAttachmentRefLike }>
 }
 const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const CODEX_MODEL_MODALITIES = ['text', 'image'] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -57,13 +58,13 @@ async function imageTurnInput(attachment: unknown, attachments: ImageAttachments
     return undefined
   }
   const ref = attachment as ImageAttachmentRefLike
-  const hostPath = attachments?.imageHostPath?.(ref)
-  if (typeof hostPath === 'string' && hostPath.length > 0) return { type: 'localImage', path: hostPath }
-  if (attachments?.readImage === undefined) {
-    console.warn(`[dsh-codex] skipping image; attachments service is unavailable (${mediaType})`)
-    return undefined
-  }
   try {
+    const hostPath = attachments?.imageHostPath?.(ref)
+    if (typeof hostPath === 'string' && hostPath.length > 0) return { type: 'localImage', path: hostPath }
+    if (attachments?.readImage === undefined) {
+      console.warn(`[dsh-codex] skipping image; attachments service is unavailable (${mediaType})`)
+      return undefined
+    }
     const stored = await attachments.readImage(ref, signal)
     if (!(stored.data instanceof Uint8Array)) throw new Error('attachment read returned no image bytes')
     const storedType = isRecord(stored.ref) && typeof stored.ref.mediaType === 'string' ? stored.ref.mediaType : mediaType
@@ -74,9 +75,19 @@ async function imageTurnInput(attachment: unknown, attachments: ImageAttachments
     return { type: 'image', url: `data:${storedType};base64,${Buffer.from(stored.data).toString('base64')}` }
   } catch (error) {
     if (signal?.aborted) throw error
-    console.warn(`[dsh-codex] skipping image; failed to read attachment (${error instanceof Error ? error.message : String(error)})`)
+    console.warn(`[dsh-codex] skipping image; failed to resolve attachment (${error instanceof Error ? error.message : String(error)})`)
     return undefined
   }
+}
+
+function offloadedImageInput(attachment: unknown, attachments: ImageAttachments | undefined): TurnInput {
+  if (!isRecord(attachment)) return { type: 'text', text: '[image omitted to fit request image limits; attachment metadata unavailable]' }
+  let access: { readonlyPath: string } | undefined
+  try {
+    const hostPath = attachments?.imageHostPath?.(attachment as ImageAttachmentRefLike)
+    if (typeof hostPath === 'string' && hostPath.length > 0) access = { readonlyPath: hostPath }
+  } catch { /* the placeholder remains useful without a local path */ }
+  return { type: 'text', text: offloadedImageText(attachment as Parameters<typeof offloadedImageText>[0], access) }
 }
 
 async function newestTurnInput(messages: GenerateOptions['messages'], attachments: ImageAttachments | undefined, signal: AbortSignal | undefined): Promise<TurnInput[]> {
@@ -97,7 +108,7 @@ async function newestTurnInput(messages: GenerateOptions['messages'], attachment
     if (block.type !== 'image') continue
     flushText()
     if (block.offloaded === true) {
-      console.warn('[dsh-codex] skipping offloaded image')
+      input.push(offloadedImageInput(block.attachment, attachments))
       continue
     }
     const image = await imageTurnInput(block.attachment, attachments, signal)
@@ -471,7 +482,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const cached = this.#modelCache.get(provider)
     if (cached?.pending !== undefined) return cached.pending
     if (cached?.value !== undefined && cached.expiresAt > Date.now()) return cached.value
-    const fallback: readonly LlmModelInfo[] = [{ provider, id: 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }]
+    const fallback: readonly LlmModelInfo[] = [{ provider, id: 'default', name: this.providerInfo(provider).name, inputModalities: [...CODEX_MODEL_MODALITIES] }]
     let pending!: Promise<readonly LlmModelInfo[]>
     pending = this.#loadModels(provider, executable).then(value => {
       const loaded = [fallback[0]!, ...value.filter(entry => entry.id !== 'default')]
@@ -501,7 +512,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
           const effortId = asString(effort.reasoningEffort)
           return effortId === undefined ? [] : [{ id: effortId, name: effortId, description: asString(effort.description) }]
         }) : []
-        return [{ provider, id, name: asString(source.displayName) ?? id, description: asString(source.description), inputModalities: Array.isArray(source.inputModalities) ? source.inputModalities.filter((x): x is 'text' | 'image' => x === 'text' || x === 'image') : ['text'], ...(efforts.length === 0 ? {} : { reasoning: { efforts, defaultEffort: asString(source.defaultReasoningEffort) } }) } as LlmModelInfo]
+        return [{ provider, id, name: asString(source.displayName) ?? id, description: asString(source.description), inputModalities: Array.isArray(source.inputModalities) ? source.inputModalities.filter((x): x is 'text' | 'image' => x === 'text' || x === 'image') : [...CODEX_MODEL_MODALITIES], ...(efforts.length === 0 ? {} : { reasoning: { efforts, defaultEffort: asString(source.defaultReasoningEffort) } }) } as LlmModelInfo]
       })
     } finally { await appServer.close().catch(() => undefined) }
   }
@@ -510,7 +521,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
   async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
     const entries = await this.listModels(provider)
     const selected = entries.find(entry => entry.id === model) ?? entries[0]
-    if (selected === undefined) return { provider, id: model || 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }
+    if (selected === undefined) return { provider, id: model || 'default', name: this.providerInfo(provider).name, inputModalities: [...CODEX_MODEL_MODALITIES] }
     return model === 'default' ? { ...selected, id: 'default' } as LlmResolvedModelInfo : selected as LlmResolvedModelInfo
   }
   async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {

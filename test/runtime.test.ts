@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { approvalGranted } from '../src/runtime.ts'
 import { ThreadStore } from '../src/thread-store.ts'
 import { collect, createAdapterHarness, options, sentMessages, waitFor } from './helpers.ts'
@@ -135,6 +137,82 @@ test('runtime warns and skips unsupported image formats while keeping the text',
   assert.equal(chunks.at(-1).type, 'finish')
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /skipping unsupported image format image\/bmp/)
+})
+
+test('runtime keeps images through the DSH LlmRuntime projection for the default model', { timeout: 10000 }, async t => {
+  const attachments = { imageHostPath: () => 'E:\\attachments\\default-route.png' }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  const prepared = await adapter.prepareCall('dsh-codex', 'default')
+  assert.ok(prepared.model.inputModalities?.includes('image'))
+  const ctx = new Context()
+  const llm = new LlmRuntime(ctx)
+  const dispose = llm.registerAdapter(['dsh-codex'], adapter)
+  t.after(async () => { dispose(); await adapter.close() })
+  const chunks = await collect(llm.stream({
+    provider: 'dsh-codex',
+    model: 'default',
+    sessionId: 'agent-1',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'describe default route' },
+        { type: 'image', attachment: { attachmentId: 'att-default', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } },
+      ],
+    }],
+  }))
+  assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'text:describe default route|localImage:path')
+  const turns = fake.spawns.flatMap(spawn => sentMessages(spawn)).filter(message => message.method === 'turn/start')
+  assert.equal(turns.length, 1)
+  assert.deepEqual(turns[0].params.input, [
+    { type: 'text', text: 'describe default route' },
+    { type: 'localImage', path: 'E:\\attachments\\default-route.png' },
+  ])
+})
+
+test('runtime warns and skips an image when attachment path resolution throws', { timeout: 5000 }, async t => {
+  const warnings = captureWarnings(t)
+  const attachments = { imageHostPath() { throw new Error('invalid attachment reference') } }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  const chunks = await collect(adapter.stream(options('ignored', {
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'still send this text' },
+        { type: 'image', attachment: { attachmentId: 'att-broken', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } },
+      ],
+    }],
+  })))
+  const turn = sentMessages(fake.spawns[0]).find(message => message.method === 'turn/start')
+  assert.deepEqual(turn.params.input, [{ type: 'text', text: 'still send this text' }])
+  assert.equal(chunks.at(-1).type, 'finish')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /failed to resolve attachment \(invalid attachment reference\)/)
+})
+
+test('runtime sends a placeholder for an offloaded image instead of forwarding bytes', { timeout: 5000 }, async t => {
+  const attachments = { imageHostPath: () => 'E:\\attachments\\large.png' }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  await collect(adapter.stream(options('ignored', {
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{
+        type: 'image',
+        offloaded: true,
+        attachment: { attachmentId: 'attachment-1', mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'large.png' },
+      }],
+    }],
+  })))
+  const turn = sentMessages(fake.spawns[0]).find(message => message.method === 'turn/start')
+  assert.equal(turn.params.input.length, 1)
+  assert.equal(turn.params.input[0].type, 'text')
+  assert.match(turn.params.input[0].text, /image omitted to fit request image limits/)
+  assert.match(turn.params.input[0].text, /large\.png.*attachment-1/)
+  assert.match(turn.params.input[0].text, /Normalized copy/)
 })
 
 test('runtime aggregates tool output by itemId and streams reasoning, text and usage', async t => {
