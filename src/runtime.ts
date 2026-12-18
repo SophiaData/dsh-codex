@@ -7,6 +7,7 @@ import { Buffer } from 'node:buffer'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
 import { codexChildEnv } from './user-env.ts'
 import { ThreadStore } from './thread-store.ts'
+import { PACKAGE_VERSION } from './version.ts'
 
 export type Backend = 'codex'
 export const PROVIDER_IDS = ['dsh-codex'] as const
@@ -24,7 +25,7 @@ interface SessionState {
   queue: Promise<void>
 }
 
-type ToolBlock = { index: number; name: string; args: string }
+type ToolBlock = { index: number; name: string; output: string }
 type TurnInput = { type: 'text'; text: string } | { type: 'localImage'; path: string } | { type: 'image'; url: string }
 interface ImageAttachmentRefLike { attachmentId?: unknown; mediaType?: unknown; name?: unknown }
 interface ImageAttachments {
@@ -37,6 +38,22 @@ const CODEX_MODEL_MODALITIES = ['text', 'image'] as const
 function toolProgressHeading(name: string, id: string): string {
   const kind = name === 'file-change' ? 'file change' : name === 'mcp-tool' ? 'MCP tool' : name
   return `[Codex ${kind} progress: ${id}]\n`
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function errorMessage(value: unknown): string | undefined {
+  return isRecord(value) ? nonEmptyString(value.message) : undefined
+}
+
+function turnFailureReason(params: unknown): string | undefined {
+  if (!isRecord(params)) return undefined
+  const turn = isRecord(params.turn) ? params.turn : undefined
+  return errorMessage(turn?.error) ?? errorMessage(params.error) ?? nonEmptyString(params.message)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -247,14 +264,14 @@ class TurnOutput {
     if (this.#ended || delta.length === 0) return
     let block = this.#toolBlocks.get(id)
     if (block === undefined) {
-      block = { index: this.#nextIndex(), name, args: '' }
+      block = { index: this.#nextIndex(), name, output: '' }
       this.#toolBlocks.set(id, block)
       // Codex executes its native tools itself. DSH treats every `tool-call`
       // block as executable, so stream progress in its own reasoning block.
       this.#queue.push({ type: 'block-start', index: block.index, blockType: 'reasoning' })
       this.#queue.push({ type: 'reasoning-delta', index: block.index, text: toolProgressHeading(name, id) })
     }
-    block.args += delta
+    block.output += delta
     this.#queue.push({ type: 'reasoning-delta', index: block.index, text: delta })
   }
 
@@ -267,7 +284,7 @@ class TurnOutput {
     this.#ended = true
     if (this.#reasoning !== undefined) this.#queue.push({ type: 'block-end', index: this.#reasoning.index, block: { type: 'reasoning', text: this.#reasoning.text } })
     if (this.#text !== undefined) this.#queue.push({ type: 'block-end', index: this.#text.index, block: { type: 'text', text: this.#text.text } })
-    for (const [id, block] of this.#toolBlocks) this.#queue.push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: toolProgressHeading(block.name, id) + block.args } })
+    for (const [id, block] of this.#toolBlocks) this.#queue.push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: toolProgressHeading(block.name, id) + block.output } })
     if (this.#usage !== undefined) this.#queue.push({ type: 'usage', usage: this.#usage })
     this.#queue.push({ type: 'finish', reason: { kind: 'stop' } })
     this.#queue.end()
@@ -302,14 +319,14 @@ class BackendSession {
     this.#threadStore = threadStore
     this.#approval = ctx.approval
     this.#process = new JsonLineProcess(ctx.subprocess, [executable, 'app-server'], cwd, codexChildEnv())
-    this.#process.onExit(() => { this.#output?.fail(new Error('dsh-codex process exited')); onExit() })
+    this.#process.onExit(error => { this.#output?.fail(error); onExit() })
   }
 
   async start(): Promise<void> {
     if (this.#started) return
     await this.#process.start()
     await this.#process.request('initialize', {
-      clientInfo: { name: 'dsh-codex', title: 'DeepSeek Harness Codex', version: '0.1.0' },
+      clientInfo: { name: 'dsh-codex', title: 'DeepSeek Harness Codex', version: PACKAGE_VERSION },
       capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: false },
     })
     this.#process.notify('initialized', {})
@@ -397,8 +414,10 @@ class BackendSession {
     const output = this.#output
     if (message.method === 'turn/completed' || message.method === 'turn/failed') {
       const failed = message.method === 'turn/failed' || (isRecord(message.params) && isRecord(message.params.turn) && message.params.turn.status === 'failed')
-      if (failed) output?.fail(new Error('dsh-codex turn failed'))
-      else output?.finish()
+      if (failed) {
+        const reason = turnFailureReason(message.params)
+        output?.fail(new Error(reason === undefined ? 'dsh-codex turn failed' : `dsh-codex turn failed: ${reason}`))
+      } else output?.finish()
       return
     }
     if (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta' || message.method === 'item/plan/delta') {
@@ -507,7 +526,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const appServer = new JsonLineProcess(this.#ctx.subprocess, [executable, 'app-server'], this.#cwdForProbe(), codexChildEnv())
     try {
       await appServer.start()
-      await appServer.request('initialize', { clientInfo: { name: 'dsh-codex', version: '0.1.0' }, capabilities: { experimentalApi: true } })
+      await appServer.request('initialize', { clientInfo: { name: 'dsh-codex', version: PACKAGE_VERSION }, capabilities: { experimentalApi: true } })
       appServer.notify('initialized', {})
       const result = await appServer.request('model/list', { limit: 100, includeHidden: false })
       const data = isRecord(result) && Array.isArray(result.data) ? result.data : []

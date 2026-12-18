@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { JsonLineProcess } from './wire.ts'
 import { codexChildEnv } from './user-env.ts'
+import { PACKAGE_VERSION } from './version.ts'
 
 const USAGE_TIMEOUT_MS = 15_000
 const USAGE_CACHE_TTL_MS = 15_000
@@ -27,7 +28,7 @@ async function requestCodexUsage(runtime: Pick<SubprocessRuntime, 'spawn'>, exec
   const process = new JsonLineProcess(runtime, [executable, 'app-server'], cwd, codexChildEnv())
   try {
     await process.start()
-    await process.request('initialize', { clientInfo: { name: 'dsh-codex', version: '0.1.0' }, capabilities: { experimentalApi: true } }, USAGE_TIMEOUT_MS)
+    await process.request('initialize', { clientInfo: { name: 'dsh-codex', version: PACKAGE_VERSION }, capabilities: { experimentalApi: true } }, USAGE_TIMEOUT_MS)
     process.notify('initialized', {})
     return await process.request('account/rateLimits/read', {}, USAGE_TIMEOUT_MS)
   } finally { await process.close().catch(() => undefined) }

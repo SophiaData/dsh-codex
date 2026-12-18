@@ -413,6 +413,15 @@ test('runtime yields partial text then fails cleanly and recovers on the next tu
   assert.equal(second.at(-1).type, 'finish')
 })
 
+test('runtime surfaces the upstream error message when a turn fails', { timeout: 5000 }, async t => {
+  const { adapter } = createAdapterHarness(['fail-with-reason'])
+  t.after(async () => { await adapter.close() })
+  await assert.rejects(collect(adapter.stream(options('fail with reason'))), error => {
+    assert.equal(error.message, 'dsh-codex turn failed: model quota exceeded')
+    return true
+  })
+})
+
 test('runtime resumes the saved native thread after an adapter restart', { timeout: 5000 }, async t => {
   const times = [1000, 2000]
   const store = tempThreadStore(t, () => times.shift() ?? 2000)
