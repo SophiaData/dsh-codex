@@ -85,8 +85,10 @@ export class ThreadStore {
       this.#prune(entries)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      const reason = code === 'ENOENT' ? 'file not found' : error instanceof Error ? error.message : String(error)
-      console.warn(`[dsh-codex] ignoring thread store ${this.#filePath}; starting with an empty mapping (${reason})`)
+      if (code !== 'ENOENT') {
+        const reason = error instanceof Error ? error.message : String(error)
+        console.warn(`[dsh-codex] ignoring thread store ${this.#filePath}; starting with an empty mapping (${reason})`)
+      }
       entries.clear()
     }
     this.#entries = entries
