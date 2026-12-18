@@ -127,6 +127,9 @@ input.on('line', line => {
       } else if (scenario === 'approval-permission') {
         pendingServerRequests.set(901, () => { completeTurn() })
         send({ jsonrpc: '2.0', id: 901, method: 'session/request_permission', params: { reason: '测试权限', command: 'echo ok' } })
+      } else if (scenario === 'fail-with-reason') {
+        event('item/agentMessage/delta', { delta: 'partial' })
+        event('turn/failed', { turn: { id: `turn-${turnCount}`, status: 'failed', error: { message: 'model quota exceeded' } } })
       } else if (scenario === 'fail-once' && turnCount === 1) {
         event('item/agentMessage/delta', { delta: 'partial' })
         event('turn/failed', { turn: { id: `turn-${turnCount}`, status: 'failed' } })

@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import type { Readable, Writable } from 'node:stream'
-import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import type { SubprocessHandle, SubprocessOutcome, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 
 export type RpcId = string | number
 export type RpcInbound = { id?: RpcId; method: string; params: unknown }
@@ -12,7 +12,7 @@ export interface WireProcess {
   respond(id: RpcId, result: unknown): void
   respondError(id: RpcId, code: number, message: string): void
   onInbound(handler: (message: RpcInbound) => void): () => void
-  onExit(handler: () => void): () => void
+  onExit(handler: (error: Error) => void): () => void
   close(): Promise<void>
 }
 
@@ -24,6 +24,13 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function processExitError(handle: SubprocessHandle, outcome: SubprocessOutcome): Error {
+  let stderr = ''
+  try { stderr = handle.collected?.stderr?.readFrom(0).text.trim() ?? '' } catch { /* keep exit facts if the collector cannot be read */ }
+  const status = `exitCode: ${outcome.exitCode}, signal: ${outcome.signal}`
+  return new Error(stderr.length === 0 ? `dsh-codex process exited (${status})` : `dsh-codex process exited (${status}): ${stderr}`)
+}
+
 export class JsonLineProcess implements WireProcess {
   #handle: SubprocessHandle | undefined
   #started: Promise<void> | undefined
@@ -31,7 +38,7 @@ export class JsonLineProcess implements WireProcess {
   #buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0)
   #pending = new Map<RpcId, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   #handlers = new Set<(message: RpcInbound) => void>()
-  #exitHandlers = new Set<() => void>()
+  #exitHandlers = new Set<(error: Error) => void>()
   #closed = false
   #discardUntilNewline = false
 
@@ -93,7 +100,7 @@ export class JsonLineProcess implements WireProcess {
     return () => this.#handlers.delete(handler)
   }
 
-  onExit(handler: () => void): () => void {
+  onExit(handler: (error: Error) => void): () => void {
     this.#exitHandlers.add(handler)
     return () => this.#exitHandlers.delete(handler)
   }
@@ -129,8 +136,16 @@ export class JsonLineProcess implements WireProcess {
     handle.stdout.on('data', chunk => this.#consume(Buffer.from(chunk as Uint8Array)))
     handle.stdout.on('error', error => this.#failPending(error instanceof Error ? error : new Error(String(error))))
     void handle.done.then(
-      () => { this.#failPending(new Error('dsh-codex process exited')); for (const handler of this.#exitHandlers) handler() },
-      error => { this.#failPending(error instanceof Error ? error : new Error(String(error))); for (const handler of this.#exitHandlers) handler() },
+      outcome => {
+        const error = processExitError(handle, outcome)
+        this.#failPending(error)
+        for (const handler of this.#exitHandlers) handler(error)
+      },
+      error => {
+        const failure = error instanceof Error ? error : new Error(String(error))
+        this.#failPending(failure)
+        for (const handler of this.#exitHandlers) handler(failure)
+      },
     )
   }
 

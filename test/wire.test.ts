@@ -13,9 +13,18 @@ function wireHarness() {
   })
   let finish
   const done = new Promise(resolve => { finish = resolve })
+  let stderrTail = ''
   const handle = {
     stdin,
     stdout,
+    collected: {
+      stderr: {
+        readFrom(fromByte) {
+          const text = fromByte === 0 ? stderrTail : ''
+          return { text, nextOffset: fromByte + text.length, lossy: false }
+        },
+      },
+    },
     done,
     terminate() { finish({ exitCode: null, signal: 'SIGTERM' }) },
     waitForExit() { return Promise.resolve(true) },
@@ -23,7 +32,8 @@ function wireHarness() {
   const spawns = []
   const runtime = { spawn(options) { spawns.push(options); return handle } }
   const proc = new JsonLineProcess(runtime, ['fake-codex', 'app-server'], process.cwd())
-  return { proc, stdout, written, spawns, exit: finish }
+  const exit = (outcome, stderr = '') => { stderrTail = stderr; finish(outcome) }
+  return { proc, stdout, written, spawns, exit }
 }
 
 test('wire splits JSON lines across chunks and delivers notifications', async () => {
@@ -96,4 +106,21 @@ test('wire rejects pending requests and notifies exit handlers when the process 
   h.exit({ exitCode: 1, signal: null })
   await assert.rejects(pending, /dsh-codex process exited/)
   await waitFor(() => exits === 1, 1000, 'exit handler')
+})
+
+test('wire includes the exit code and collected stderr tail in abnormal exit errors', async () => {
+  const h = wireHarness()
+  await h.proc.start()
+  let exitError
+  h.proc.onExit(error => { exitError = error })
+  const pending = h.proc.request('never', {})
+  await waitFor(() => h.written.length === 1, 1000, 'request write')
+  h.exit({ exitCode: 2, signal: null }, 'fatal: authentication expired\n')
+  const expected = 'dsh-codex process exited (exitCode: 2, signal: null): fatal: authentication expired'
+  await assert.rejects(pending, error => {
+    assert.equal(error.message, expected)
+    return true
+  })
+  await waitFor(() => exitError !== undefined, 1000, 'exit handler error')
+  assert.equal(exitError.message, expected)
 })
