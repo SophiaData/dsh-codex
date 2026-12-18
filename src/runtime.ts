@@ -7,7 +7,7 @@ import { Buffer } from 'node:buffer'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
 import { codexChildEnv } from './user-env.ts'
 import { ThreadStore } from './thread-store.ts'
-import { PACKAGE_VERSION } from './version.ts'
+import { CODEX_CLIENT_INFO } from './client-info.ts'
 
 export type Backend = 'codex'
 export const PROVIDER_IDS = ['dsh-codex'] as const
@@ -326,7 +326,7 @@ class BackendSession {
     if (this.#started) return
     await this.#process.start()
     await this.#process.request('initialize', {
-      clientInfo: { name: 'dsh-codex', title: 'DeepSeek Harness Codex', version: PACKAGE_VERSION },
+      clientInfo: CODEX_CLIENT_INFO,
       capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: false },
     })
     this.#process.notify('initialized', {})
@@ -526,7 +526,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const appServer = new JsonLineProcess(this.#ctx.subprocess, [executable, 'app-server'], this.#cwdForProbe(), codexChildEnv())
     try {
       await appServer.start()
-      await appServer.request('initialize', { clientInfo: { name: 'dsh-codex', version: PACKAGE_VERSION }, capabilities: { experimentalApi: true } })
+      await appServer.request('initialize', { clientInfo: CODEX_CLIENT_INFO, capabilities: { experimentalApi: true } })
       appServer.notify('initialized', {})
       const result = await appServer.request('model/list', { limit: 100, includeHidden: false })
       const data = isRecord(result) && Array.isArray(result.data) ? result.data : []
