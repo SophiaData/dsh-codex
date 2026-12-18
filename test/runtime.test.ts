@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { approvalGranted } from '../src/runtime.ts'
 import { ThreadStore } from '../src/thread-store.ts'
+import { PACKAGE_VERSION } from '../src/version.ts'
 import { collect, createAdapterHarness, options, sentMessages, waitFor } from './helpers.ts'
 
 function tempThreadStore(t, now = Date.now) {
@@ -335,6 +336,23 @@ test('runtime passes the inherited environment to model catalog discovery', asyn
   assert.deepEqual(fake.spawns[0].options.argv, ['fake-codex', 'app-server'])
   assert.equal(fake.spawns[0].options.env?.[marker], 'preserved')
   assert.equal(models.find(model => model.id === 'gpt-6-astra').reasoning.efforts.length, 2)
+})
+
+test('runtime initializes app-server with the shared Codex client identity', async t => {
+  const { adapter, fake } = createAdapterHarness(['models'])
+  t.after(async () => { await adapter.close() })
+
+  await adapter.listModels('dsh-codex')
+  assert.equal(fake.spawns.length, 1)
+  const catalogInitialize = sentMessages(fake.spawns[0]).find(message => message.method === 'initialize')
+  assert.ok(catalogInitialize)
+  assert.deepEqual(catalogInitialize.params.clientInfo, { name: 'codex_cli_rs', version: PACKAGE_VERSION })
+
+  await collect(adapter.stream(options('hello')))
+  assert.equal(fake.spawns.length, 2)
+  const sessionInitialize = sentMessages(fake.spawns[1]).find(message => message.method === 'initialize')
+  assert.ok(sessionInitialize)
+  assert.deepEqual(sessionInitialize.params.clientInfo, { name: 'codex_cli_rs', version: PACKAGE_VERSION })
 })
 
 test('runtime does not cache the fallback after a failed model catalog request', async t => {
