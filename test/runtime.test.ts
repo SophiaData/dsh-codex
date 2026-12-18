@@ -139,6 +139,59 @@ test('runtime warns and skips unsupported image formats while keeping the text',
   assert.match(warnings[0], /skipping unsupported image format image\/bmp/)
 })
 
+test('runtime rejects a pure image message when the only image format is unsupported', { timeout: 5000 }, async t => {
+  const warnings = captureWarnings(t)
+  const attachments = { imageHostPath: () => 'E:\\attachments\\unsupported.bmp' }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  await assert.rejects(
+    collect(adapter.stream(options('ignored', {
+      messages: [{
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'image', attachment: { attachmentId: 'att-bmp', mediaType: 'image/bmp', bytes: 2, width: 1, height: 1 } }],
+      }],
+    }))),
+    /dsh-codex: no supported text or image input/,
+  )
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /skipping unsupported image format image\/bmp/)
+  assert.equal(fake.spawns.length, 0)
+})
+
+test('runtime propagates an abort raised while readImage is in flight', { timeout: 5000 }, async t => {
+  const warnings = captureWarnings(t)
+  const controller = new AbortController()
+  const abortReason = new Error('cancelled during image read')
+  let reads = 0
+  const attachments = {
+    async readImage() {
+      reads += 1
+      controller.abort(abortReason)
+      throw abortReason
+    },
+  }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  await assert.rejects(
+    collect(adapter.stream(options('ignored', {
+      signal: controller.signal,
+      messages: [{
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'image', attachment: { attachmentId: 'att-pure', mediaType: 'image/png', bytes: 4, width: 1, height: 1 } }],
+      }],
+    }))),
+    error => {
+      assert.equal(error, abortReason)
+      return true
+    },
+  )
+  assert.equal(reads, 1)
+  assert.equal(warnings.length, 0)
+  assert.equal(fake.spawns.length, 0)
+})
+
 test('runtime keeps images through the DSH LlmRuntime projection for the default model', { timeout: 10000 }, async t => {
   const attachments = { imageHostPath: () => 'E:\\attachments\\default-route.png' }
   const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })

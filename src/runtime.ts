@@ -52,12 +52,14 @@ async function imageTurnInput(attachment: unknown, attachments: ImageAttachments
     console.warn('[dsh-codex] skipping image without an attachment reference')
     return undefined
   }
-  const mediaType = attachment.mediaType
+  const mediaType = typeof attachment.mediaType === 'string' ? attachment.mediaType.trim().toLowerCase() : undefined
   if (typeof mediaType !== 'string' || !CODEX_IMAGE_MEDIA_TYPES.has(mediaType)) {
     console.warn(`[dsh-codex] skipping unsupported image format ${String(mediaType ?? 'unknown')}`)
     return undefined
   }
   const ref = attachment as ImageAttachmentRefLike
+  // DSH returns undefined when host paths are unavailable; the local provider throws
+  // INVALID_ATTACHMENT_REF only for an invalid durable attachmentId, so skip a thrown reference.
   try {
     const hostPath = attachments?.imageHostPath?.(ref)
     if (typeof hostPath === 'string' && hostPath.length > 0) return { type: 'localImage', path: hostPath }
@@ -66,13 +68,14 @@ async function imageTurnInput(attachment: unknown, attachments: ImageAttachments
       return undefined
     }
     const stored = await attachments.readImage(ref, signal)
-    if (!(stored.data instanceof Uint8Array)) throw new Error('attachment read returned no image bytes')
-    const storedType = isRecord(stored.ref) && typeof stored.ref.mediaType === 'string' ? stored.ref.mediaType : mediaType
+    if (!(stored.data instanceof Uint8Array) || stored.data.byteLength === 0) throw new Error('attachment read returned no image bytes')
+    const storedMediaType = isRecord(stored.ref) && typeof stored.ref.mediaType === 'string' ? stored.ref.mediaType : mediaType
+    const storedType = storedMediaType.trim().toLowerCase()
     if (!CODEX_IMAGE_MEDIA_TYPES.has(storedType)) {
       console.warn(`[dsh-codex] skipping unsupported image format ${storedType}`)
       return undefined
     }
-    return { type: 'image', url: `data:${storedType};base64,${Buffer.from(stored.data).toString('base64')}` }
+    return { type: 'image', url: `data:${storedType};base64,${Buffer.from(stored.data.buffer, stored.data.byteOffset, stored.data.byteLength).toString('base64')}` }
   } catch (error) {
     if (signal?.aborted) throw error
     console.warn(`[dsh-codex] skipping image; failed to resolve attachment (${error instanceof Error ? error.message : String(error)})`)
@@ -551,6 +554,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     state.queue = new Promise(resolve => { release = resolve })
     await previous
     try {
+      if (options.signal?.aborted) throw abortError(options.signal)
       const attachments = typeof this.#ctx.get === 'function' ? this.#ctx.get('attachments') as ImageAttachments | undefined : undefined
       yield* session.prompt(await newestTurnInput(options.messages, attachments, options.signal), options.signal, options.model, options.reasoningEffort)
     } finally { release() }
