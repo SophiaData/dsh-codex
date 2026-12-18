@@ -110,6 +110,16 @@ input.on('line', line => {
         event('item/agentMessage/delta', { delta: 'world' })
         event('account/rateLimits/updated', { inputTokens: 3, outputTokens: 2 })
         completeTurn()
+      } else if (scenario === 'image-input') {
+        const input = Array.isArray(params?.input) ? params.input : []
+        const summary = input.map(part => {
+          if (part?.type === 'text') return `text:${part.text}`
+          if (part?.type === 'localImage') return `localImage:${typeof part.path === 'string' && part.path.length > 0 ? 'path' : 'missing'}`
+          if (part?.type === 'image') return `image:${typeof part.url === 'string' && part.url.startsWith('data:image/') ? 'data' : 'url'}`
+          return `other:${String(part?.type)}`
+        }).join('|')
+        event('item/agentMessage/delta', { delta: summary })
+        completeTurn()
       } else if (scenario === 'approval-command') {
         pendingServerRequests.set(900, () => { completeTurn() })
         send({ jsonrpc: '2.0', id: 900, method: 'item/commandExecution/requestApproval', params: { command: 'echo ok' } })

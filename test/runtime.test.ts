@@ -59,6 +59,84 @@ test('runtime ignores injected reminders and forwards the latest real user promp
   assert.deepEqual(turn.params.input, [{ type: 'text', text: 'remember 7391' }])
 })
 
+test('runtime forwards text and images in order using a local attachment path', { timeout: 5000 }, async t => {
+  const seen = []
+  const attachments = {
+    imageHostPath(ref) {
+      seen.push(ref)
+      return 'E:\\attachments\\picture.png'
+    },
+  }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  const chunks = await collect(adapter.stream(options('ignored', {
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'describe this image' },
+        { type: 'image', attachment: { attachmentId: 'att-png', mediaType: 'image/png', bytes: 3, width: 1, height: 1 } },
+      ],
+    }],
+  })))
+  const turn = sentMessages(fake.spawns[0]).find(message => message.method === 'turn/start')
+  assert.deepEqual(turn.params.input, [
+    { type: 'text', text: 'describe this image' },
+    { type: 'localImage', path: 'E:\\attachments\\picture.png' },
+  ])
+  assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'text:describe this image|localImage:path')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].attachmentId, 'att-png')
+  assert.equal(chunks.at(-1).type, 'finish')
+})
+
+test('runtime forwards a pure image message without text as a data URL fallback', { timeout: 5000 }, async t => {
+  const bytes = Uint8Array.from([137, 80, 78, 71])
+  let reads = 0
+  const attachments = {
+    async readImage(ref) {
+      reads += 1
+      return { ref, data: bytes }
+    },
+  }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  const chunks = await collect(adapter.stream(options('ignored', {
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-pure', mediaType: 'image/png', bytes: 4, width: 1, height: 1 } }],
+    }],
+  })))
+  const turn = sentMessages(fake.spawns[0]).find(message => message.method === 'turn/start')
+  assert.deepEqual(turn.params.input, [{ type: 'image', url: `data:image/png;base64,${Buffer.from(bytes).toString('base64')}` }])
+  assert.equal(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'image:data')
+  assert.equal(reads, 1)
+  assert.equal(chunks.at(-1).type, 'finish')
+})
+
+test('runtime warns and skips unsupported image formats while keeping the text', { timeout: 5000 }, async t => {
+  const warnings = captureWarnings(t)
+  const attachments = { imageHostPath: () => 'E:\\attachments\\unsupported.bmp' }
+  const { adapter, fake } = createAdapterHarness(['image-input'], undefined, { attachments })
+  t.after(async () => { await adapter.close() })
+  const chunks = await collect(adapter.stream(options('ignored', {
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'see this image' },
+        { type: 'image', attachment: { attachmentId: 'att-bmp', mediaType: 'image/bmp', bytes: 2, width: 1, height: 1 } },
+      ],
+    }],
+  })))
+  const turn = sentMessages(fake.spawns[0]).find(message => message.method === 'turn/start')
+  assert.deepEqual(turn.params.input, [{ type: 'text', text: 'see this image' }])
+  assert.equal(chunks.at(-1).type, 'finish')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /skipping unsupported image format image\/bmp/)
+})
+
 test('runtime aggregates tool output by itemId and streams reasoning, text and usage', async t => {
   const { adapter } = createAdapterHarness(['tools'])
   t.after(async () => { await adapter.close() })

@@ -55,18 +55,17 @@ test('thread store persists only agent mappings with threadId, cwd and updatedAt
   assert.deepEqual(reloaded.get('agent-2'), { threadId: 'thread-b', cwd: 'E:\\work\\other', updatedAt: 12345 })
 })
 
-test('thread store degrades on missing or corrupt files and can persist again', async t => {
+test('thread store initializes missing files silently and warns on corrupt files', async t => {
   const { dir, file } = tempFile(t)
   const warnings = captureWarnings(t)
   const missing = new ThreadStore({ filePath: file })
   assert.equal(missing.get('agent-1'), undefined)
-  assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /starting with an empty mapping/)
+  assert.equal(warnings.length, 0)
   writeFileSync(file, '{broken json', 'utf8')
   const corrupt = new ThreadStore({ filePath: file })
   assert.equal(corrupt.get('agent-1'), undefined)
-  assert.equal(warnings.length, 2)
-  assert.match(warnings[1], /starting with an empty mapping/)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /starting with an empty mapping/)
   await corrupt.set('agent-1', 'thread-recovered', 'E:\\work\\recovered')
   const recovered = new ThreadStore({ filePath: file }).get('agent-1')
   assert.equal(recovered.threadId, 'thread-recovered')

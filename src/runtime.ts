@@ -4,6 +4,7 @@ import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelIn
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
+import { Buffer } from 'node:buffer'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
 import { codexChildEnv } from './user-env.ts'
 import { ThreadStore } from './thread-store.ts'
@@ -25,6 +26,13 @@ interface SessionState {
 }
 
 type ToolBlock = { index: number; name: string; args: string }
+type TurnInput = { type: 'text'; text: string } | { type: 'localImage'; path: string } | { type: 'image'; url: string }
+interface ImageAttachmentRefLike { attachmentId?: unknown; mediaType?: unknown; name?: unknown }
+interface ImageAttachments {
+  imageHostPath?(ref: ImageAttachmentRefLike): string | undefined
+  readImage?(ref: ImageAttachmentRefLike, signal?: AbortSignal): Promise<{ data?: unknown; ref?: ImageAttachmentRefLike }>
+}
+const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -38,10 +46,66 @@ function textOf(value: unknown): string | undefined {
   if (Array.isArray(value.content)) return value.content.map(textOf).filter((x): x is string => x !== undefined).join('') || undefined
   return undefined
 }
-function newestPrompt(messages: GenerateOptions['messages']): string {
+async function imageTurnInput(attachment: unknown, attachments: ImageAttachments | undefined, signal: AbortSignal | undefined): Promise<TurnInput | undefined> {
+  if (!isRecord(attachment)) {
+    console.warn('[dsh-codex] skipping image without an attachment reference')
+    return undefined
+  }
+  const mediaType = attachment.mediaType
+  if (typeof mediaType !== 'string' || !CODEX_IMAGE_MEDIA_TYPES.has(mediaType)) {
+    console.warn(`[dsh-codex] skipping unsupported image format ${String(mediaType ?? 'unknown')}`)
+    return undefined
+  }
+  const ref = attachment as ImageAttachmentRefLike
+  const hostPath = attachments?.imageHostPath?.(ref)
+  if (typeof hostPath === 'string' && hostPath.length > 0) return { type: 'localImage', path: hostPath }
+  if (attachments?.readImage === undefined) {
+    console.warn(`[dsh-codex] skipping image; attachments service is unavailable (${mediaType})`)
+    return undefined
+  }
+  try {
+    const stored = await attachments.readImage(ref, signal)
+    if (!(stored.data instanceof Uint8Array)) throw new Error('attachment read returned no image bytes')
+    const storedType = isRecord(stored.ref) && typeof stored.ref.mediaType === 'string' ? stored.ref.mediaType : mediaType
+    if (!CODEX_IMAGE_MEDIA_TYPES.has(storedType)) {
+      console.warn(`[dsh-codex] skipping unsupported image format ${storedType}`)
+      return undefined
+    }
+    return { type: 'image', url: `data:${storedType};base64,${Buffer.from(stored.data).toString('base64')}` }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    console.warn(`[dsh-codex] skipping image; failed to read attachment (${error instanceof Error ? error.message : String(error)})`)
+    return undefined
+  }
+}
+
+async function newestTurnInput(messages: GenerateOptions['messages'], attachments: ImageAttachments | undefined, signal: AbortSignal | undefined): Promise<TurnInput[]> {
   const message = [...messages].reverse().find(item => item.role === 'user' && (!isRecord(item.source) || item.source.kind === 'user'))
   if (message === undefined) throw new Error('dsh-codex: no direct user prompt')
-  return message.content.filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text').map(block => block.text).join('\n').trim()
+  const input: TurnInput[] = []
+  let texts: string[] = []
+  const flushText = () => {
+    const text = texts.join('\n').trim()
+    if (text.length > 0) input.push({ type: 'text', text })
+    texts = []
+  }
+  for (const block of message.content) {
+    if (block.type === 'text') {
+      texts.push(block.text)
+      continue
+    }
+    if (block.type !== 'image') continue
+    flushText()
+    if (block.offloaded === true) {
+      console.warn('[dsh-codex] skipping offloaded image')
+      continue
+    }
+    const image = await imageTurnInput(block.attachment, attachments, signal)
+    if (image !== undefined) input.push(image)
+  }
+  flushText()
+  if (input.length === 0) throw new Error('dsh-codex: no supported text or image input')
+  return input
 }
 function asString(value: unknown): string | undefined { return typeof value === 'string' ? value : undefined }
 
@@ -235,7 +299,7 @@ class BackendSession {
     this.#started = true
   }
 
-  async *prompt(prompt: string, signal: AbortSignal | undefined, model = 'default', reasoningEffort?: string): AsyncGenerator<StreamChunk> {
+  async *prompt(input: TurnInput[], signal: AbortSignal | undefined, model = 'default', reasoningEffort?: string): AsyncGenerator<StreamChunk> {
     await this.start()
     if (signal?.aborted) throw abortError(signal)
     this.#toolBlocks.clear()
@@ -252,7 +316,7 @@ class BackendSession {
     try {
       await this.#ensureThread()
       if (signal?.aborted) throw abortError(signal)
-      const response = await this.#process.request('turn/start', { threadId: this.#threadId, input: [{ type: 'text', text: prompt }], ...(model === 'default' ? {} : { model }), ...(reasoningEffort === undefined ? {} : { effort: reasoningEffort }) })
+      const response = await this.#process.request('turn/start', { threadId: this.#threadId, input, ...(model === 'default' ? {} : { model }), ...(reasoningEffort === undefined ? {} : { effort: reasoningEffort }) })
       this.#turnId = this.#extractId(response, 'turn')
       if (signal?.aborted) throw abortError(signal)
       const fromResponse = textOf(response)
@@ -475,7 +539,10 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const previous = state.queue
     state.queue = new Promise(resolve => { release = resolve })
     await previous
-    try { yield* session.prompt(newestPrompt(options.messages), options.signal, options.model, options.reasoningEffort) } finally { release() }
+    try {
+      const attachments = typeof this.#ctx.get === 'function' ? this.#ctx.get('attachments') as ImageAttachments | undefined : undefined
+      yield* session.prompt(await newestTurnInput(options.messages, attachments, options.signal), options.signal, options.model, options.reasoningEffort)
+    } finally { release() }
   }
 
   async disposeAgent(agentId: string): Promise<void> {

@@ -73,6 +73,7 @@ export function createAdapterHarness(scenarios, onApproval, harnessOptions = {})
     threadStore = new ThreadStore({ filePath })
   }
   const agent = { id: agentId, ctx: {}, session: { header: { cwd } } }
+  const attachments = harnessOptions.attachments
   const ctx = {
     subprocess: fake.runtime,
     approval: {
@@ -82,6 +83,7 @@ export function createAdapterHarness(scenarios, onApproval, harnessOptions = {})
       },
     },
     agents: { currentInitiator: () => agent, get: () => agent },
+    get(name) { return name === 'attachments' ? attachments : undefined },
   }
   const adapter = new CodeAgentsAdapter(ctx, { codex: 'fake-codex' }, threadStore)
   return { adapter, fake, approvals, agent, threadStore }
