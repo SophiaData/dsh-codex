@@ -39,7 +39,7 @@ function textOf(value: unknown): string | undefined {
   return undefined
 }
 function newestPrompt(messages: GenerateOptions['messages']): string {
-  const message = [...messages].reverse().find(item => item.role === 'user')
+  const message = [...messages].reverse().find(item => item.role === 'user' && (!isRecord(item.source) || item.source.kind === 'user'))
   if (message === undefined) throw new Error('dsh-codex: no direct user prompt')
   return message.content.filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text').map(block => block.text).join('\n').trim()
 }

@@ -45,6 +45,20 @@ test('runtime streams text deltas before the turn completes', { timeout: 5000 },
   assert.equal(chunks.at(-1).type, 'finish')
 })
 
+test('runtime ignores injected reminders and forwards the latest real user prompt', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['models'])
+  t.after(async () => { await adapter.close() })
+  const chunks = await collect(adapter.stream(options('ignored', {
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'remember 7391' }] },
+      { role: 'user', source: { kind: 'system-reminder' }, content: [{ type: 'text', text: 'injected reminder' }] },
+    ],
+  })))
+  assert.equal(chunks.at(-1).type, 'finish')
+  const turn = sentMessages(fake.spawns[0]).find(message => message.method === 'turn/start')
+  assert.deepEqual(turn.params.input, [{ type: 'text', text: 'remember 7391' }])
+})
+
 test('runtime aggregates tool output by itemId and streams reasoning, text and usage', async t => {
   const { adapter } = createAdapterHarness(['tools'])
   t.after(async () => { await adapter.close() })
