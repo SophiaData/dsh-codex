@@ -2,7 +2,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, ResolvedRetryPolicy, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { LlmAdapter, offloadedImageText } from '@deepseek-ai/dsh-llm'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { Buffer } from 'node:buffer'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
@@ -34,6 +33,11 @@ interface ImageAttachments {
 }
 const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const CODEX_MODEL_MODALITIES = ['text', 'image'] as const
+
+function toolProgressHeading(name: string, id: string): string {
+  const kind = name === 'file-change' ? 'file change' : name === 'mcp-tool' ? 'MCP tool' : name
+  return `[Codex ${kind} progress: ${id}]\n`
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -196,10 +200,6 @@ class ChunkQueue {
         queued.text += chunk.text
         return true
       }
-      if (queued.type === 'tool-call-delta' && chunk.type === 'tool-call-delta' && queued.index === chunk.index && queued.id === chunk.id) {
-        queued.argumentsDelta += chunk.argumentsDelta
-        return true
-      }
     }
     return false
   }
@@ -249,10 +249,13 @@ class TurnOutput {
     if (block === undefined) {
       block = { index: this.#nextIndex(), name, args: '' }
       this.#toolBlocks.set(id, block)
-      this.#queue.push({ type: 'block-start', index: block.index, blockType: 'tool-call' })
+      // Codex executes its native tools itself. DSH treats every `tool-call`
+      // block as executable, so stream progress in its own reasoning block.
+      this.#queue.push({ type: 'block-start', index: block.index, blockType: 'reasoning' })
+      this.#queue.push({ type: 'reasoning-delta', index: block.index, text: toolProgressHeading(name, id) })
     }
     block.args += delta
-    this.#queue.push({ type: 'tool-call-delta', index: block.index, id: ToolCallId(id), name: block.name, argumentsDelta: delta })
+    this.#queue.push({ type: 'reasoning-delta', index: block.index, text: delta })
   }
 
   usage(usage: TokenUsage): void {
@@ -264,7 +267,7 @@ class TurnOutput {
     this.#ended = true
     if (this.#reasoning !== undefined) this.#queue.push({ type: 'block-end', index: this.#reasoning.index, block: { type: 'reasoning', text: this.#reasoning.text } })
     if (this.#text !== undefined) this.#queue.push({ type: 'block-end', index: this.#text.index, block: { type: 'text', text: this.#text.text } })
-    for (const [id, block] of this.#toolBlocks) this.#queue.push({ type: 'block-end', index: block.index, block: { type: 'tool-call', id: ToolCallId(id), name: block.name, arguments: block.args } })
+    for (const [id, block] of this.#toolBlocks) this.#queue.push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: toolProgressHeading(block.name, id) + block.args } })
     if (this.#usage !== undefined) this.#queue.push({ type: 'usage', usage: this.#usage })
     this.#queue.push({ type: 'finish', reason: { kind: 'stop' } })
     this.#queue.end()
