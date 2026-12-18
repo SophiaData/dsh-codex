@@ -1,0 +1,88 @@
+import { spawn } from 'node:child_process'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { CodeAgentsAdapter } from '../src/runtime.ts'
+
+const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-codex-app-server.mjs')
+
+export function createFakeRuntime(scenarios = ['models']) {
+  const spawns = []
+  let call = 0
+  const runtime = {
+    spawn(options) {
+      const scenario = scenarios[Math.min(call, scenarios.length - 1)] ?? 'models'
+      call += 1
+      const child = spawn(process.execPath, [fixture], {
+        cwd: options.cwd,
+        env: { ...process.env, ...(options.env ?? {}), DSH_CODEX_FAKE_SCENARIO: scenario },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      const sent = []
+      let stderr = ''
+      child.stderr.on('data', chunk => { stderr += String(chunk) })
+      const originalWrite = child.stdin.write.bind(child.stdin)
+      child.stdin.write = (chunk, ...rest) => {
+        sent.push(String(chunk))
+        return originalWrite(chunk, ...rest)
+      }
+      let exited = false
+      const done = new Promise(resolve => {
+        child.once('exit', (code, signal) => { exited = true; resolve({ exitCode: code, signal }) })
+        child.once('error', () => { exited = true; resolve({ exitCode: null, signal: null }) })
+      })
+      const handle = {
+        stdin: child.stdin,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        done,
+        terminate() { if (!exited) child.kill() },
+        waitForExit() { return done.then(() => true) },
+      }
+      spawns.push({ options, child, handle, scenario, sent, stderr: () => stderr })
+      return handle
+    },
+  }
+  return { runtime, spawns }
+}
+
+export function sentMessages(spawn) {
+  return spawn.sent.join('').split('\n').filter(Boolean).map(line => JSON.parse(line))
+}
+
+export function createAdapterHarness(scenarios, onApproval) {
+  const fake = createFakeRuntime(scenarios)
+  const approvals = []
+  const agent = { id: 'agent-1', ctx: {}, session: { header: { cwd: process.cwd() } } }
+  const ctx = {
+    subprocess: fake.runtime,
+    approval: {
+      request(request) {
+        approvals.push(request)
+        return onApproval === undefined ? Promise.resolve('allowed-once') : onApproval(request, approvals.length)
+      },
+    },
+    agents: { currentInitiator: () => agent, get: () => agent },
+  }
+  const adapter = new CodeAgentsAdapter(ctx, { codex: 'fake-codex' })
+  return { adapter, fake, approvals, agent }
+}
+
+export function options(text = 'hello', extra = {}) {
+  return { provider: 'dsh-codex', model: 'gpt-6-astra', messages: [{ role: 'user', content: [{ type: 'text', text }] }], ...extra }
+}
+
+export async function collect(iterable) {
+  const chunks = []
+  for await (const chunk of iterable) chunks.push(chunk)
+  return chunks
+}
+
+export async function waitFor(predicate, timeoutMs = 3000, label = 'condition') {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    const value = predicate()
+    if (value !== undefined && value !== false) return value
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}

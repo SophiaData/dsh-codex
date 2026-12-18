@@ -18,6 +18,7 @@ export interface WireProcess {
 
 const REQUEST_TIMEOUT_MS = 10 * 60_000
 const GRACE_MS = 2_000
+const MAX_LINE_BYTES = 1024 * 1024
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -32,6 +33,7 @@ export class JsonLineProcess implements WireProcess {
   #handlers = new Set<(message: RpcInbound) => void>()
   #exitHandlers = new Set<() => void>()
   #closed = false
+  #discardUntilNewline = false
 
   constructor(
     private readonly runtime: Pick<SubprocessRuntime, 'spawn'>,
@@ -41,7 +43,7 @@ export class JsonLineProcess implements WireProcess {
   ) {}
 
   async start(): Promise<void> {
-    if (this.#closed) throw new Error('code-agents process is closed')
+    if (this.#closed) throw new Error('dsh-codex process is closed')
     if (this.#handle !== undefined) return
     this.#started ??= this.#startOnce().catch(error => { this.#handle = undefined; throw error }).finally(() => { this.#started = undefined })
     return this.#started
@@ -52,7 +54,7 @@ export class JsonLineProcess implements WireProcess {
     const promise = new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id)
-        reject(new Error(`code-agents request timed out: ${method}`))
+        reject(new Error(`dsh-codex request timed out: ${method}`))
       }, timeoutMs)
       timer.unref?.()
       this.#pending.set(id, { resolve, reject, timer })
@@ -102,7 +104,7 @@ export class JsonLineProcess implements WireProcess {
     this.#handle = undefined
     for (const [id, pending] of this.#pending) {
       clearTimeout(pending.timer)
-      pending.reject(new Error('code-agents process closed'))
+      pending.reject(new Error('dsh-codex process closed'))
       this.#pending.delete(id)
     }
     if (handle === undefined) return
@@ -120,38 +122,62 @@ export class JsonLineProcess implements WireProcess {
     })
     if (handle.stdin === undefined || handle.stdout === undefined) {
       handle.terminate()
-      throw new Error('code-agents runtime requires piped stdio')
+      throw new Error('dsh-codex runtime requires piped stdio')
     }
     this.#handle = handle
     handle.stdin?.on('error', error => this.#failPending(error instanceof Error ? error : new Error(String(error))))
     handle.stdout.on('data', chunk => this.#consume(Buffer.from(chunk as Uint8Array)))
     handle.stdout.on('error', error => this.#failPending(error instanceof Error ? error : new Error(String(error))))
     void handle.done.then(
-      () => { this.#failPending(new Error('code-agents process exited')); for (const handler of this.#exitHandlers) handler() },
+      () => { this.#failPending(new Error('dsh-codex process exited')); for (const handler of this.#exitHandlers) handler() },
       error => { this.#failPending(error instanceof Error ? error : new Error(String(error))); for (const handler of this.#exitHandlers) handler() },
     )
   }
 
   #write(value: unknown): void {
     const stdin = this.#handle?.stdin as Writable | undefined
-    if (stdin === undefined || !stdin.writable) throw new Error('code-agents process is not running')
+    if (stdin === undefined || !stdin.writable) throw new Error('dsh-codex process is not running')
     stdin.write(`${JSON.stringify(value)}\n`)
   }
 
   #consume(chunk: Buffer<ArrayBufferLike>): void {
-    this.#buffer = this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk])
-    let newline = this.#buffer.indexOf(0x0a)
-    while (newline >= 0) {
-      const line = this.#buffer.subarray(0, newline)
-      this.#buffer = this.#buffer.subarray(newline + 1)
+    let start = 0
+    while (start < chunk.length) {
+      if (this.#discardUntilNewline) {
+        const newline = chunk.indexOf(0x0a, start)
+        if (newline < 0) return
+        this.#discardUntilNewline = false
+        start = newline + 1
+        continue
+      }
+      const newline = chunk.indexOf(0x0a, start)
+      if (newline < 0) {
+        const rest = chunk.subarray(start)
+        if (this.#buffer.length + rest.length > MAX_LINE_BYTES) {
+          this.#buffer = Buffer.alloc(0)
+          this.#discardUntilNewline = true
+          console.warn(`[dsh-codex] dropped oversized stdout line exceeding ${MAX_LINE_BYTES} bytes`)
+        } else if (rest.length > 0) {
+          this.#buffer = this.#buffer.length === 0 ? Buffer.from(rest) : Buffer.concat([this.#buffer, rest])
+        }
+        return
+      }
+      const part = chunk.subarray(start, newline)
+      start = newline + 1
+      if (this.#buffer.length + part.length > MAX_LINE_BYTES) {
+        this.#buffer = Buffer.alloc(0)
+        console.warn(`[dsh-codex] dropped oversized stdout line exceeding ${MAX_LINE_BYTES} bytes`)
+        continue
+      }
+      const line = this.#buffer.length === 0 ? part : Buffer.concat([this.#buffer, part])
+      this.#buffer = Buffer.alloc(0)
       if (line.length > 0) this.#line(line)
-      newline = this.#buffer.indexOf(0x0a)
     }
   }
 
   #line(line: Buffer): void {
     let value: unknown
-    try { value = JSON.parse(line.toString('utf8')) } catch { return }
+    try { value = JSON.parse(line.toString('utf8')) } catch { console.warn('[dsh-codex] ignored malformed JSON line from CLI'); return }
     if (!record(value)) return
     const id = typeof value.id === 'string' || typeof value.id === 'number' ? value.id : undefined
     if (id !== undefined && ('result' in value || 'error' in value)) {
@@ -161,11 +187,6 @@ export class JsonLineProcess implements WireProcess {
       clearTimeout(pending.timer)
       if (record(value.error)) pending.reject(new Error(typeof value.error.message === 'string' ? value.error.message : 'upstream JSON-RPC error'))
       else pending.resolve(value.result)
-      return
-    }
-    if (typeof value.method !== 'string' && typeof value.event === 'string') {
-      const message: RpcInbound = { method: 'agy/event', params: value }
-      for (const handler of this.#handlers) handler(message)
       return
     }
     if (typeof value.method !== 'string') return

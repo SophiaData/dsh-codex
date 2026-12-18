@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict'
+import { PassThrough } from 'node:stream'
+import test from 'node:test'
+import { JsonLineProcess } from '../src/wire.ts'
+import { waitFor } from './helpers.ts'
+
+function wireHarness() {
+  const stdout = new PassThrough()
+  const stdin = new PassThrough()
+  const written = []
+  stdin.on('data', chunk => {
+    for (const line of String(chunk).split('\n').filter(Boolean)) written.push(JSON.parse(line))
+  })
+  let finish
+  const done = new Promise(resolve => { finish = resolve })
+  const handle = {
+    stdin,
+    stdout,
+    done,
+    terminate() { finish({ exitCode: null, signal: 'SIGTERM' }) },
+    waitForExit() { return Promise.resolve(true) },
+  }
+  const spawns = []
+  const runtime = { spawn(options) { spawns.push(options); return handle } }
+  const proc = new JsonLineProcess(runtime, ['fake-codex', 'app-server'], process.cwd())
+  return { proc, stdout, written, spawns, exit: finish }
+}
+
+test('wire splits JSON lines across chunks and delivers notifications', async () => {
+  const h = wireHarness()
+  await h.proc.start()
+  const received = []
+  h.proc.onInbound(message => received.push(message))
+  const response = h.proc.request('ping', { value: 1 })
+  await waitFor(() => h.written.length === 1, 1000, 'request write')
+  const id = h.written[0].id
+  h.stdout.write(`{"jsonrpc":"2.0","id":${id},"res`)
+  h.stdout.write('ult":{"ok":true}}\n{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"h')
+  h.stdout.write('i"}}\n{"jsonrpc":"2.0","method":"delta","params":{}}\n')
+  assert.deepEqual(await response, { ok: true })
+  await waitFor(() => received.length === 2, 1000, 'notifications')
+  assert.equal(received[0].method, 'item/agentMessage/delta')
+  assert.equal(received[0].params.delta, 'hi')
+  assert.equal(received[1].method, 'delta')
+  await h.proc.close()
+})
+
+test('wire drops oversized lines with diagnostics and continues on the next line', async t => {
+  const h = wireHarness()
+  const warnings = []
+  const originalWarn = console.warn
+  console.warn = (...args) => { warnings.push(args.join(' ')) }
+  t.after(() => { console.warn = originalWarn })
+  await h.proc.start()
+  const received = []
+  h.proc.onInbound(message => received.push(message))
+  const max = 1024 * 1024
+  h.stdout.write('x'.repeat(max + 1))
+  h.stdout.write('still-too-long')
+  h.stdout.write('\n')
+  h.stdout.write('{"jsonrpc":"2.0","method":"after-fragment","params":{}}\n')
+  h.stdout.write('z'.repeat(max + 1) + '\n')
+  h.stdout.write('{"jsonrpc":"2.0","method":"after-complete","params":{}}\n')
+  await waitFor(() => received.length === 2, 2000, 'valid lines after oversized lines')
+  assert.deepEqual(received.map(message => message.method), ['after-fragment', 'after-complete'])
+  assert.equal(warnings.length, 2)
+  assert.match(warnings[0], /oversized stdout line/)
+  await h.proc.close()
+})
+
+test('wire reports malformed JSON and still parses later lines', async t => {
+  const h = wireHarness()
+  const warnings = []
+  const originalWarn = console.warn
+  console.warn = (...args) => { warnings.push(args.join(' ')) }
+  t.after(() => { console.warn = originalWarn })
+  await h.proc.start()
+  const received = []
+  h.proc.onInbound(message => received.push(message))
+  h.stdout.write('{not json}\n')
+  h.stdout.write('{"jsonrpc":"2.0","method":"valid","params":{}}\n')
+  await waitFor(() => received.length === 1, 1000, 'valid notification')
+  assert.equal(received[0].method, 'valid')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /malformed JSON line/)
+  await h.proc.close()
+})
+
+test('wire rejects pending requests and notifies exit handlers when the process exits', async () => {
+  const h = wireHarness()
+  await h.proc.start()
+  let exits = 0
+  h.proc.onExit(() => { exits += 1 })
+  const pending = h.proc.request('never', {})
+  await waitFor(() => h.written.length === 1, 1000, 'request write')
+  h.exit({ exitCode: 1, signal: null })
+  await assert.rejects(pending, /dsh-codex process exited/)
+  await waitFor(() => exits === 1, 1000, 'exit handler')
+})
