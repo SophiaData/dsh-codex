@@ -572,3 +572,50 @@ test('disposeAgent removes the persisted mapping and the next request starts a f
   assert.ok(sentMessages(fake.spawns[1]).some(message => message.method === 'thread/start'))
   assert.notEqual(store.get('agent-1')?.threadId, saved.threadId)
 })
+
+test('runtime drains 160 distinct tool progress items and finishes when the consumer is paused', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['many-tool-progress'])
+  t.after(async () => { await adapter.close() })
+  const iterator = adapter.stream(options('many tool blocks'))[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.equal(first.value?.type, 'block-start')
+  await waitFor(() => fake.spawns[0]?.sent.join('').includes('"method":"turn/start"'), 3000, 'turn/start')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  const chunks = []
+  for (let next = first; !next.done; next = await iterator.next()) chunks.push(next.value)
+  const ends = chunks.filter(chunk => chunk.type === 'block-end')
+  assert.equal(ends.length, 160)
+  for (let n = 1; n <= 160; n += 1) {
+    const block = ends[n - 1]?.type === 'block-end' ? ends[n - 1].block : undefined
+    assert.equal(block?.type === 'reasoning' ? block.text : '', `[Codex command progress: cmd-${n}]\ntool-${n}\n`)
+  }
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage'), { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } })
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  assert.equal(fake.spawns.length, 1)
+})
+
+test('runtime rejects non-codex presets before creating a session', async t => {
+  for (const preset of ['ptc', '']) {
+    const { adapter, fake } = createAdapterHarness(['models'], undefined, { preset: preset || 'undefined-preset' })
+    t.after(async () => { await adapter.close() })
+    await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
+      message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
+    })
+    assert.equal(fake.spawns.length, 0)
+    assert.equal(adapter['#agents']?.size ?? 0, 0)
+  }
+})
+
+test('runtime rechecks the preset before reusing an existing session', async t => {
+  const harness = createAdapterHarness(['models'])
+  const { adapter, fake, presetContext: presets } = harness
+  t.after(async () => { await adapter.close() })
+  assert.equal((await collect(adapter.stream(options('first turn')))).at(-1)?.type, 'finish')
+  assert.equal(fake.spawns.length, 1)
+  presets.composedPreset = () => 'ptc'
+  await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
+    message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
+  })
+  assert.equal(fake.spawns.length, 1)
+  assert.equal(sentMessages(fake.spawns[0]).some(message => message.method === 'turn/start' && message.params.threadId !== undefined), true)
+})

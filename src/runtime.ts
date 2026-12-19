@@ -16,7 +16,7 @@ export function providerFor(_backend: Backend): typeof PROVIDER_IDS[number] { re
 export function backendFor(provider: string): Backend | undefined { return provider === 'dsh-codex' ? 'codex' : undefined }
 
 const NO_RETRY: ResolvedRetryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze([]), initialDelayMs: 500, maxDelayMs: 10_000, jitterRatio: 0.1 })
-const STREAM_QUEUE_CAPACITY = 128
+const STREAM_QUEUE_CAPACITY = 4096
 
 interface SessionState {
   backend: Backend
@@ -169,16 +169,20 @@ class ChunkQueue {
   readonly #items: StreamChunk[] = []
   readonly #waiters: Array<{ resolve: (chunk: StreamChunk | undefined) => void; reject: (error: Error) => void }> = []
   readonly #capacity: number
+  readonly #sealing: boolean
   #ended = false
   #error: Error | undefined
 
-  constructor(capacity: number) { this.#capacity = capacity }
+  constructor(capacity: number, sealing = false) {
+    this.#capacity = capacity
+    this.#sealing = sealing
+  }
 
-  push(chunk: StreamChunk): void {
+  push(chunk: StreamChunk, closing = false): void {
     if (this.#ended || this.#error !== undefined) return
     const waiter = this.#waiters.shift()
     if (waiter !== undefined) { waiter.resolve(chunk); return }
-    if (this.#items.length >= this.#capacity) {
+    if (this.#items.length >= this.#capacity && !(closing && this.#sealing && (chunk.type === 'block-end' || chunk.type === 'usage' || chunk.type === 'finish'))) {
       if (!this.#coalesce(chunk)) this.fail(new Error('dsh-codex: stream queue overflow'))
       return
     }
@@ -223,7 +227,7 @@ class ChunkQueue {
 }
 
 class TurnOutput {
-  readonly #queue = new ChunkQueue(STREAM_QUEUE_CAPACITY)
+  readonly #queue = new ChunkQueue(STREAM_QUEUE_CAPACITY, true)
   readonly #nextIndex: () => number
   readonly #toolBlocks: Map<string, ToolBlock>
   #text: { index: number; text: string } | undefined
@@ -282,11 +286,11 @@ class TurnOutput {
   finish(): void {
     if (this.#ended) return
     this.#ended = true
-    if (this.#reasoning !== undefined) this.#queue.push({ type: 'block-end', index: this.#reasoning.index, block: { type: 'reasoning', text: this.#reasoning.text } })
-    if (this.#text !== undefined) this.#queue.push({ type: 'block-end', index: this.#text.index, block: { type: 'text', text: this.#text.text } })
-    for (const [id, block] of this.#toolBlocks) this.#queue.push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: toolProgressHeading(block.name, id) + block.output } })
-    if (this.#usage !== undefined) this.#queue.push({ type: 'usage', usage: this.#usage })
-    this.#queue.push({ type: 'finish', reason: { kind: 'stop' } })
+    if (this.#reasoning !== undefined) this.#queue.push({ type: 'block-end', index: this.#reasoning.index, block: { type: 'reasoning', text: this.#reasoning.text } }, true)
+    if (this.#text !== undefined) this.#queue.push({ type: 'block-end', index: this.#text.index, block: { type: 'text', text: this.#text.text } }, true)
+    for (const [id, block] of this.#toolBlocks) this.#queue.push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: toolProgressHeading(block.name, id) + block.output } }, true)
+    if (this.#usage !== undefined) this.#queue.push({ type: 'usage', usage: this.#usage }, true)
+    this.#queue.push({ type: 'finish', reason: { kind: 'stop' } }, true)
     this.#queue.end()
   }
 
@@ -558,6 +562,10 @@ export class CodeAgentsAdapter extends LlmAdapter {
     if (backend === undefined) throw new Error(`dsh-codex: unsupported provider ${options.provider}`)
     const agent = this.#ctx.agents.currentInitiator() ?? (options.sessionId === undefined ? undefined : this.#ctx.agents.get(options.sessionId))
     if (agent === undefined) throw new Error('dsh-codex: model request has no owning agent')
+    const agentPresets = this.#ctx.agentPresets ?? this.#ctx.get?.('agentPresets')
+    if (agentPresets !== undefined && agentPresets.composedPreset(agent.ctx) !== 'codex') {
+      throw new Error(`dsh-codex: provider ${options.provider} is available only to the codex preset`)
+    }
     const cwd = this.#cwd(agent)
     const key = String(agent.id)
     let state = this.#agents.get(key)
