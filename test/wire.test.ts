@@ -124,3 +124,29 @@ test('wire includes the exit code and collected stderr tail in abnormal exit err
   await waitFor(() => exitError !== undefined, 1000, 'exit handler error')
   assert.equal(exitError.message, expected)
 })
+
+test('wire strips ANSI styling and keeps only the final 1000 stderr characters on abnormal exit', async () => {
+  const h = wireHarness()
+  await h.proc.start()
+  let exitError
+  h.proc.onExit(error => { exitError = error })
+  const pending = h.proc.request('never', {})
+  await waitFor(() => h.written.length === 1, 1000, 'request write')
+  const fatal = 'FATAL: out of memory: authentication failed'
+  const stderr = '\x1b[0m' + '\x1b[31m' + 'warning '.repeat(150) + '\x1b[1;33m' + fatal + '\x1b[0m' + '\x1b[0m   \n'
+  assert.ok(stderr.length > 1000)
+  assert.ok(stderr.endsWith(fatal + '\x1b[0m\x1b[0m   \n'))
+  h.exit({ exitCode: 137, signal: null }, stderr)
+  const prefix = 'dsh-codex process exited (exitCode: 137, signal: null): ...'
+  const verify = error => {
+    assert.ok(error.message.startsWith(prefix))
+    assert.ok(error.message.endsWith(fatal))
+    assert.ok(error.message.length > 1040)
+    assert.ok(error.message.length <= prefix.length + 1000)
+    assert.equal(error.message.includes('\x1b'), false)
+    return true
+  }
+  await assert.rejects(pending, verify)
+  await waitFor(() => exitError !== undefined, 1000, 'exit handler error')
+  assert.equal(verify(exitError), true)
+})

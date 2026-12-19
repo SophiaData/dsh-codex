@@ -83,10 +83,11 @@ export function createAdapterHarness(scenarios, onApproval, harnessOptions = {})
       },
     },
     agents: { currentInitiator: () => agent, get: () => agent },
+    agentPresets: { composedPreset: () => harnessOptions.preset ?? 'codex' },
     get(name) { return name === 'attachments' ? attachments : undefined },
   }
   const adapter = new CodeAgentsAdapter(ctx, { codex: 'fake-codex' }, threadStore)
-  return { adapter, fake, approvals, agent, threadStore }
+  return { adapter, fake, approvals, agent, threadStore, presetContext: ctx.agentPresets }
 }
 
 export function options(text = 'hello', extra = {}) {
