@@ -38,10 +38,8 @@ export function createFakeRuntime(scenarios = ['models']) {
       let flushed = false
       let gate = false
       let frame = ''
-      const prepareQueue = () => {
-        if (gate) return
-        gate = true
-        delete handle.stdout
+      const observeQueue = () => {
+        let frame = ''
         child.stdout.on('data', chunk => {
           frame += chunk.toString('utf8')
           let newline = frame.indexOf('\n')
@@ -51,14 +49,12 @@ export function createFakeRuntime(scenarios = ['models']) {
             const message = JSON.parse(line)
             if (message.method === 'turn/completed' && message.params?.turn?.id === 'turn-1') {
               flushed = true
-              gate = false
-              child.stdout.pause()
-              return
             }
             newline = frame.indexOf('\n')
           }
         })
       }
+      if (scenario === 'capacity-tool-progress' || scenario === 'overflow-tool-progress') observeQueue()
       let exited = false
       const done = new Promise(resolve => {
         child.once('exit', (code, signal) => { exited = true; resolve({ exitCode: code, signal }) })
@@ -72,7 +68,7 @@ export function createFakeRuntime(scenarios = ['models']) {
         terminate() { if (!exited) child.kill() },
         waitForExit() { return done.then(() => true) },
       }
-      spawns.push({ options, child, handle, scenario, sent, flushed: () => flushed, prepareQueue, stderr: () => stderr })
+      spawns.push({ options, child, handle, scenario, sent, flushed: () => flushed, stderr: () => stderr })
       return handle
     },
   }

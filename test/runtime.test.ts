@@ -633,7 +633,6 @@ test('runtime drains 1366 tool blocks without overflowing and preserves terminal
   const first = await iterator.next()
   assert.equal(first.value?.type, 'block-start')
   await waitFor(() => fake.spawns[0]?.sent.length === 4, 3000, 'turn/start')
-  fake.spawns[0].prepareQueue()
   await waitFor(() => fake.spawns[0].flushed(), 3000, 'terminal frames received')
   // Only the first chunk was consumed; the final tool output arrived with completion.
   const chunks = []
@@ -657,7 +656,6 @@ test('runtime rejects a new tool block after the queue reaches 4096 chunks', { t
   const first = await iterator.next()
   assert.equal(first.value?.type, 'block-start')
   await waitFor(() => fake.spawns[0]?.sent.length === 4, 3000, 'turn/start')
-  fake.spawns[0].prepareQueue()
   await waitFor(() => fake.spawns[0].flushed(), 3000, 'completion received')
   const received = []
   await assert.rejects(async () => {
