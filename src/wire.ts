@@ -28,7 +28,11 @@ function processExitError(handle: SubprocessHandle, outcome: SubprocessOutcome):
   let stderr = ''
   try {
     const raw = handle.collected?.stderr?.readFrom(0).text ?? ''
-    stderr = raw.replace(/\x1b\[[0-9;:?]*[ -\/]*[A-Za-z]/g, '').replace(/\u009b[0-9;:?]*[ -\/]*[A-Za-z]/g, '').trim()
+    stderr = raw
+      .replace(/(?:\x1b\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)/g, '')
+      .replace(/(?:\x1b\[|\u009b)[0-?]*[ -\/]*[@-~]/g, '')
+      .replace(/\x1b[ -\/]*[@-Z\\-_]|\x1b[()*+]?[0-Z\\^_`-~]/g, '')
+      .trim()
     if (stderr.length > 1000) stderr = '...' + stderr.slice(-1000)
   } catch { /* keep exit facts if the collector cannot be read */ }
   const status = `exitCode: ${outcome.exitCode}, signal: ${outcome.signal}`
