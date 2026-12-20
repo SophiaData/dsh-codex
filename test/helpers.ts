@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -34,6 +35,24 @@ export function createFakeRuntime(scenarios = ['models']) {
         sent.push(String(chunk))
         return originalWrite(chunk, ...rest)
       }
+      let flushed = false
+      const observeQueue = () => {
+        let frame = ''
+        child.stdout.on('data', chunk => {
+          frame += chunk.toString('utf8')
+          let newline = frame.indexOf('\n')
+          while (newline >= 0) {
+            const line = frame.slice(0, newline)
+            frame = frame.slice(newline + 1)
+            const message = JSON.parse(line)
+            if (message.method === 'turn/completed' && message.params?.turn?.id === 'turn-1') {
+              flushed = true
+            }
+            newline = frame.indexOf('\n')
+          }
+        })
+      }
+      if (scenario === 'capacity-tool-progress' || scenario === 'overflow-tool-progress') observeQueue()
       let exited = false
       const done = new Promise(resolve => {
         child.once('exit', (code, signal) => { exited = true; resolve({ exitCode: code, signal }) })
@@ -47,7 +66,7 @@ export function createFakeRuntime(scenarios = ['models']) {
         terminate() { if (!exited) child.kill() },
         waitForExit() { return done.then(() => true) },
       }
-      spawns.push({ options, child, handle, scenario, sent, stderr: () => stderr })
+      spawns.push({ options, child, handle, scenario, sent, flushed: () => flushed, stderr: () => stderr })
       return handle
     },
   }
@@ -58,7 +77,7 @@ export function sentMessages(spawn) {
   return spawn.sent.join('').split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
-export function createAdapterHarness(scenarios, onApproval, harnessOptions = {}) {
+export function createAdapterHarness(scenarios, onApproval, harnessOptions = {}, configureContext = ctx => ctx) {
   const fake = createFakeRuntime(scenarios)
   const approvals = []
   const agentId = harnessOptions.agentId ?? 'agent-1'
@@ -83,10 +102,17 @@ export function createAdapterHarness(scenarios, onApproval, harnessOptions = {})
       },
     },
     agents: { currentInitiator: () => agent, get: () => agent },
+    agentPresets: {
+      composedPreset(agentContext) {
+        assert.equal(agentContext, agent.ctx)
+        return 'preset' in harnessOptions ? harnessOptions.preset : 'codex'
+      },
+    },
     get(name) { return name === 'attachments' ? attachments : undefined },
   }
-  const adapter = new CodeAgentsAdapter(ctx, { codex: 'fake-codex' }, threadStore)
-  return { adapter, fake, approvals, agent, threadStore }
+  const configured = configureContext(ctx)
+  const adapter = new CodeAgentsAdapter(configured, { codex: 'fake-codex' }, threadStore)
+  return { adapter, fake, approvals, agent, threadStore, presetContext: configured.agentPresets, context: configured }
 }
 
 export function options(text = 'hello', extra = {}) {

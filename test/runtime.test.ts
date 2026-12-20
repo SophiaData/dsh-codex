@@ -572,3 +572,111 @@ test('disposeAgent removes the persisted mapping and the next request starts a f
   assert.ok(sentMessages(fake.spawns[1]).some(message => message.method === 'thread/start'))
   assert.notEqual(store.get('agent-1')?.threadId, saved.threadId)
 })
+
+test('runtime drains 160 distinct tool progress items and finishes when the consumer is paused', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['many-tool-progress'])
+  t.after(async () => { await adapter.close() })
+  const chunks = []
+  for await (const chunk of adapter.stream(options('many tool blocks'))) {
+    chunks.push(chunk)
+    if (chunks.length === 1) {
+      assert.equal(chunk.type, 'block-start')
+      await waitFor(() => fake.spawns[0]?.sent.length === 4, 3000, 'turn/start')
+    }
+  }
+  const ends = chunks.filter(chunk => chunk.type === 'block-end')
+  assert.equal(ends.length, 160)
+  for (let n = 1; n <= 160; n += 1) {
+    const block = ends[n - 1]?.type === 'block-end' ? ends[n - 1].block : undefined
+    assert.equal(block?.type === 'reasoning' ? block.text : '', `[Codex command progress: cmd-${n}]\ntool-${n}\n`)
+  }
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage'), { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } })
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  assert.equal(fake.spawns.length, 1)
+})
+
+test('runtime rejects non-codex presets before creating a session', async t => {
+  for (const preset of ['ptc', undefined]) {
+    const { adapter, fake, presetContext, threadStore, agent } = createAdapterHarness(['models'], undefined, { preset })
+    t.after(async () => { await adapter.close() })
+    assert.equal(presetContext.composedPreset(agent.ctx), preset)
+    await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
+      message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
+    })
+    assert.equal(fake.spawns.length, 0)
+    assert.equal(threadStore.get('agent-1'), undefined)
+  }
+})
+
+test('runtime rechecks the preset before reusing an existing session', async t => {
+  const harness = createAdapterHarness(['models'])
+  const { adapter, fake, presetContext: presets, threadStore } = harness
+  t.after(async () => { await adapter.close() })
+  assert.equal((await collect(adapter.stream(options('first turn')))).at(-1)?.type, 'finish')
+  assert.equal(fake.spawns.length, 1)
+  const saved = threadStore.get('agent-1')
+  for (const preset of ['ptc', undefined]) {
+    presets.composedPreset = value => { assert.equal(value, harness.agent.ctx); return preset }
+    await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
+      message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
+    })
+    assert.equal(fake.spawns.length, 1)
+    assert.equal(sentMessages(fake.spawns[0]).filter(message => message.method === 'turn/start').length, 1)
+    assert.deepEqual(threadStore.get('agent-1'), saved)
+  }
+})
+
+test('runtime drains 1366 tool blocks without overflowing and preserves terminal frames at full capacity', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['capacity-tool-progress'])
+  t.after(async () => { await adapter.close() })
+  const iterator = adapter.stream(options('full queue'))[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.equal(first.value?.type, 'block-start')
+  await waitFor(() => fake.spawns[0]?.sent.length === 4, 3000, 'turn/start')
+  await waitFor(() => fake.spawns[0].flushed(), 3000, 'terminal frames received')
+  // Only the first chunk was consumed; the final tool output arrived with completion.
+  const chunks = []
+  for (let next = first; !next.done; next = await iterator.next()) chunks.push(next.value)
+  // The initial and last tool content coalesced at capacity, leaving room for every block-end.
+  assert.equal(chunks.length, 5465)
+  const ends = chunks.filter(chunk => chunk.type === 'block-end')
+  assert.equal(ends.length, 1366)
+  assert.equal(ends[0]?.block.type === 'reasoning' ? ends[0].block.text : '', '[Codex command progress: cmd-1]\ntool-1\n')
+  const last = ends.at(-1)
+  assert.equal(last?.block.type === 'reasoning' ? last.block.text : '', '[Codex command progress: cmd-1366]\ntool-1366\n')
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage'), { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } })
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  assert.equal(fake.spawns.length, 1)
+})
+
+test('runtime rejects a new tool block after the queue reaches 4096 chunks', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['overflow-tool-progress'])
+  t.after(async () => { await adapter.close() })
+  const iterator = adapter.stream(options('queue overflow'))[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.equal(first.value?.type, 'block-start')
+  await waitFor(() => fake.spawns[0]?.sent.length === 4, 3000, 'turn/start')
+  await waitFor(() => fake.spawns[0].flushed(), 3000, 'completion received')
+  const received = []
+  await assert.rejects(async () => {
+    for (let next = first; !next.done; next = await iterator.next()) received.push(next.value)
+  }, { message: 'dsh-codex: stream queue overflow' })
+  assert.equal(received.length, 4097)
+})
+
+test('runtime resolves agentPresets from the injected context getter', async t => {
+  const { adapter, fake, agent, context } = createAdapterHarness(['models'], undefined, {}, ctx => {
+    delete ctx.agentPresets
+    ctx.get = name => name === 'agentPresets' ? { composedPreset: value => {
+      assert.equal(value, agent.ctx)
+      return 'ptc'
+    } } : undefined
+    return ctx
+  })
+  t.after(async () => { await adapter.close() })
+  assert.equal(context.agentPresets, undefined)
+  await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
+    message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
+  })
+  assert.equal(fake.spawns.length, 0)
+})
