@@ -580,7 +580,6 @@ test('runtime drains 160 distinct tool progress items and finishes when the cons
   const first = await iterator.next()
   assert.equal(first.value?.type, 'block-start')
   await waitFor(() => fake.spawns[0]?.sent.join('').includes('"method":"turn/start"'), 3000, 'turn/start')
-  await new Promise(resolve => setTimeout(resolve, 50))
   const chunks = []
   for (let next = first; !next.done; next = await iterator.next()) chunks.push(next.value)
   const ends = chunks.filter(chunk => chunk.type === 'block-end')
@@ -595,27 +594,67 @@ test('runtime drains 160 distinct tool progress items and finishes when the cons
 })
 
 test('runtime rejects non-codex presets before creating a session', async t => {
-  for (const preset of ['ptc', '']) {
-    const { adapter, fake } = createAdapterHarness(['models'], undefined, { preset: preset || 'undefined-preset' })
+  for (const preset of ['ptc', undefined]) {
+    const { adapter, fake, presetContext, threadStore } = createAdapterHarness(['models'], undefined, { preset })
     t.after(async () => { await adapter.close() })
+    assert.equal(presetContext.composedPreset({}), preset)
     await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
       message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
     })
     assert.equal(fake.spawns.length, 0)
-    assert.equal(adapter['#agents']?.size ?? 0, 0)
+    assert.equal(threadStore.get('agent-1'), undefined)
   }
 })
 
 test('runtime rechecks the preset before reusing an existing session', async t => {
   const harness = createAdapterHarness(['models'])
-  const { adapter, fake, presetContext: presets } = harness
+  const { adapter, fake, presetContext: presets, threadStore } = harness
   t.after(async () => { await adapter.close() })
   assert.equal((await collect(adapter.stream(options('first turn')))).at(-1)?.type, 'finish')
   assert.equal(fake.spawns.length, 1)
-  presets.composedPreset = () => 'ptc'
-  await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
-    message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
-  })
+  const saved = threadStore.get('agent-1')
+  for (const preset of ['ptc', undefined]) {
+    presets.composedPreset = () => preset
+    await assert.rejects(collect(adapter.stream(options('wrong preset'))), {
+      message: 'dsh-codex: provider dsh-codex is available only to the codex preset',
+    })
+    assert.equal(fake.spawns.length, 1)
+    assert.equal(sentMessages(fake.spawns[0]).filter(message => message.method === 'turn/start').length, 1)
+    assert.deepEqual(threadStore.get('agent-1'), saved)
+  }
+})
+
+test('runtime drains 1366 tool blocks without overflowing and preserves terminal frames at full capacity', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['capacity-tool-progress'])
+  t.after(async () => { await adapter.close() })
+  const iterator = adapter.stream(options('full queue'))[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.equal(first.value?.type, 'block-start')
+  await waitFor(() => fake.spawns[0]?.sent.join('').includes('"method":"turn/start"'), 3000, 'turn/start')
+  const chunks = []
+  for (let next = first; !next.done; next = await iterator.next()) chunks.push(next.value)
+  const ends = chunks.filter(chunk => chunk.type === 'block-end')
+  assert.equal(ends.length, 1366)
+  assert.equal(ends[0]?.block.type === 'reasoning' ? ends[0].block.text : '', '[Codex command progress: cmd-1]\ntool-1\n')
+  const last = ends.at(-1)
+  assert.equal(last?.block.type === 'reasoning' ? last.block.text : '', '[Codex command progress: cmd-1366]\ntool-1366\n')
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage'), { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } })
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
   assert.equal(fake.spawns.length, 1)
-  assert.equal(sentMessages(fake.spawns[0]).some(message => message.method === 'turn/start' && message.params.threadId !== undefined), true)
+})
+
+test('runtime rejects a new tool block after the queue reaches 4096 chunks', { timeout: 5000 }, async t => {
+  const { adapter, fake } = createAdapterHarness(['overflow-tool-progress'])
+  t.after(async () => { await adapter.close() })
+  const iterator = adapter.stream(options('queue overflow'))[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  assert.equal(first.value?.type, 'block-start')
+  await waitFor(() => fake.spawns[0]?.sent.join('').includes('"method":"turn/start"'), 3000, 'turn/start')
+  // Let the mock receive and emit the turn before the consumer resumes draining.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  const received = []
+  await assert.rejects(async () => {
+    for (let next = first; !next.done; next = await iterator.next()) received.push(next.value)
+  }, { message: 'dsh-codex: stream queue overflow' })
+  assert.equal(received.length, 4097)
 })

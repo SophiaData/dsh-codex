@@ -117,6 +117,17 @@ input.on('line', line => {
         }
         event('account/rateLimits/updated', { inputTokens: 3, outputTokens: 2 })
         completeTurn()
+      } else if (scenario === 'capacity-tool-progress') {
+        for (let n = 1; n <= 1366; n += 1) {
+          event('item/commandExecution/outputDelta', { itemId: `cmd-${n}`, delta: `tool-${n}\n` })
+        }
+        event('account/rateLimits/updated', { inputTokens: 3, outputTokens: 2 })
+        completeTurn()
+      } else if (scenario === 'overflow-tool-progress') {
+        for (let n = 1; n <= 1367; n += 1) {
+          event('item/commandExecution/outputDelta', { itemId: `cmd-${n}`, delta: `tool-${n}\n` })
+        }
+        completeTurn()
       } else if (scenario === 'image-input') {
         const input = Array.isArray(params?.input) ? params.input : []
         const summary = input.map(part => {
