@@ -36,8 +36,6 @@ export function createFakeRuntime(scenarios = ['models']) {
         return originalWrite(chunk, ...rest)
       }
       let flushed = false
-      let gate = false
-      let frame = ''
       const observeQueue = () => {
         let frame = ''
         child.stdout.on('data', chunk => {
